@@ -33,10 +33,6 @@
     <BuildOS Condition="'$(__BuildOS)' == '' And '$([MSBuild]::IsOSPlatform(Linux))' == 'true'">Linux</BuildOS>
     <BuildOS Condition="'$(__BuildOS)' == '' And '$([MSBuild]::IsOSPlatform(OSX))' == 'true'">OSX</BuildOS>
 
-    <!-- TODO: converge on one property for BuildOS and __BuildOS (and similar), and remove these extra lines. -->
-    <__BuildOS>$(BuildOS)</__BuildOS>
-    <__BuildArch>$(BuildArch)</__BuildArch>
-
     <Configuration Condition="'$(Configuration)' == ''">$(BuildType)</Configuration>
     <Platform Condition="'$(Platform)' == ''">$(BuildArch)</Platform>
 
@@ -50,8 +46,6 @@
     <ProjectDir>$(__ProjectDir)</ProjectDir>
     <RootRepoDir>$(ProjectDir)</RootRepoDir>
     <ProjectDir Condition="'$(__ProjectDir)'==''">$(MSBuildThisFileDirectory)</ProjectDir>
-
-    <BaseIntermediateOutputPath>$(RootRepoDir)artifacts\obj\$(PlatformConfigPathPart)\</BaseIntermediateOutputPath>
 
     <SourceDir>$(__SourceDir)\</SourceDir>
     <SourceDir Condition="'$(__SourceDir)'==''">$(ProjectDir)src\</SourceDir>
@@ -67,7 +61,7 @@
   </PropertyGroup>
 
   <PropertyGroup>
-    <BinaryenBuildDir>$(BaseIntermediateOutputPath)binaryen\</BinaryenBuildDir>
+    <BinaryenBuildDir>$(RootBinDir)obj\$(PlatformConfigPathPart)\binaryen\</BinaryenBuildDir>
     <BinaryenInstallDir>$(BinDir)binaryen\</BinaryenInstallDir>
   </PropertyGroup>
 </Project>

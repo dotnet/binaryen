@@ -8,6 +8,10 @@
     <MonoLLVMToolsVersion Condition="'$(MonoLLVMTargetOS)' == 'linux-musl'">$(runtimelinuxmuslx64MicrosoftNETCoreRuntimeMonoLLVMToolsVersion)</MonoLLVMToolsVersion>
   </PropertyGroup>
 
+  <ItemGroup>
+    <ProjectReference Include="eng\nuget\Microsoft.NETCore.Runtime.Wasm.Binaryen.Transport\Microsoft.NETCore.Runtime.Wasm.Binaryen.Transport.proj" />
+  </ItemGroup>
+
   <ItemGroup Condition="'$(BuildOS)' == 'Linux'">
     <PackageReference Include="runtime.$(MonoLLVMTargetOS)-$(TargetArchitecture).Microsoft.NETCore.Runtime.Mono.LLVM.Tools"
                       Version="$(MonoLLVMToolsVersion)"
@@ -139,9 +143,5 @@
     <WriteLinesToFile File="$(BinaryenInstallDir)\.emsdk_version"
       Overwrite="true"
       Lines="$(BinaryenEmsdkVersion)" />
-  </Target>
-
-  <Target Name="ReallyPack" BeforeTargets="Pack">
-    <MSBuild Projects="eng/nuget/packages.builds" Targets="Build" />
   </Target>
 </Project>

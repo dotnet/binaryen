@@ -1,0 +1,50 @@
+<Project Sdk="Microsoft.Build.NoTargets">
+
+  <PropertyGroup>
+    <TargetFramework>$(BundledNETCoreAppTargetFramework)</TargetFramework>
+    <IsPackable>true</IsPackable>
+    <BeforePack>$(BeforePack);AddPackageContent</BeforePack>
+    <PackageRID Condition="'$(OutputRID)' != ''">$(OutputRID)</PackageRID>
+    <PackageRID Condition="'$(PackageRID)' == '' and '$(BuildOS)' == 'Windows_NT'">win-$(TargetArchitecture)</PackageRID>
+    <PackageRID Condition="'$(PackageRID)' == '' and '$(BuildOS)' == 'OSX'">osx-$(TargetArchitecture)</PackageRID>
+    <PackageRID Condition="'$(PackageRID)' == ''">linux-$(TargetArchitecture)</PackageRID>
+    <PackageId>runtime.$(PackageRID).$(MSBuildProjectName)</PackageId>
+    <PackageDescription>Binaryen tools, as used by EMSDK to compile WASM applications</PackageDescription>
+    <PackageLicenseFile>LICENSE</PackageLicenseFile>
+    <!-- Don't exclude files and folders starting with a '.', i.e. tools/<rid>/.emsdk_version. -->
+    <NoDefaultExcludes>true</NoDefaultExcludes>
+    <!-- Produce a symbols package with the native symbol files, which are excluded from the main package. -->
+    <IncludeSymbols>true</IncludeSymbols>
+    <!-- Needed so NuGet includes the debug symbol files. -->
+    <IncludeBuildOutput>true</IncludeBuildOutput>
+    <AllowedOutputExtensionsInSymbolsPackageBuildOutputFolder>$(AllowedOutputExtensionsInSymbolsPackageBuildOutputFolder);.dbg;.dwarf</AllowedOutputExtensionsInSymbolsPackageBuildOutputFolder>
+    <TargetsForTfmSpecificDebugSymbolsInPackage>$(TargetsForTfmSpecificDebugSymbolsInPackage);AddPackageSymbols</TargetsForTfmSpecificDebugSymbolsInPackage>
+    <BinaryenSymbolFiles>$(BinaryenInstallDir)**\*.pdb;$(BinaryenInstallDir)**\*.dbg;$(BinaryenInstallDir)**\*.dwarf</BinaryenSymbolFiles>
+    <SuppressDependenciesWhenPacking>true</SuppressDependenciesWhenPacking>
+    <IsShippingPackage>false</IsShippingPackage>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="$(RepoRoot)LICENSE" Pack="true" PackagePath="/" />
+  </ItemGroup>
+
+  <Target Name="AddPackageContent">
+    <ItemGroup>
+      <!-- Pack appends the %(RecursiveDir) of wildcard items to their PackagePath. -->
+      <Content Include="$(BinaryenInstallDir)**"
+               Exclude="$(BinaryenSymbolFiles)"
+               PackagePath="tools/$(PackageRID)/" />
+    </ItemGroup>
+  </Target>
+
+  <Target Name="AddPackageSymbols">
+    <ItemGroup>
+      <_BinaryenSymbolFile Include="$(BinaryenSymbolFiles)" />
+      <!-- Pack prefixes the TargetPath with lib/<tfm>/, unless it is rooted. -->
+      <TfmSpecificDebugSymbolsFile Include="@(_BinaryenSymbolFile)"
+                                   TargetPath="/tools/$(PackageRID)/%(_BinaryenSymbolFile.RecursiveDir)%(_BinaryenSymbolFile.Filename)%(_BinaryenSymbolFile.Extension)"
+                                   TargetFramework="$(TargetFramework)" />
+    </ItemGroup>
+  </Target>
+
+</Project>
