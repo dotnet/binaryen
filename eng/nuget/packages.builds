@@ -1,5 +1,0 @@
-<Project Sdk="Microsoft.Build.Traversal">
-  <ItemGroup>
-    <ProjectReference Include="Microsoft.NETCore.Runtime.Wasm.Binaryen.Transport\Microsoft.NETCore.Runtime.Wasm.Binaryen.Transport.builds" />
-  </ItemGroup>
-</Project>
