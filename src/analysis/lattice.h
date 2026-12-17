@@ -17,9 +17,7 @@
 #ifndef wasm_analysis_lattice_h
 #define wasm_analysis_lattice_h
 
-#if __cplusplus >= 202002L
 #include <concepts>
-#endif // __cplusplus >= 202002L
 
 namespace wasm::analysis {
 
@@ -37,8 +35,6 @@ inline LatticeComparison reverseComparison(LatticeComparison comparison) {
   }
 }
 
-#if __cplusplus >= 202002L
-
 template<typename L>
 concept Lattice = requires(const L& lattice,
                            const typename L::Element& constElem,
@@ -48,8 +44,7 @@ concept Lattice = requires(const L& lattice,
   requires std::copyable<typename L::Element>;
   // Get the bottom element of this lattice.
   { lattice.getBottom() } noexcept -> std::same_as<typename L::Element>;
-  // Compare two elements of this lattice. TODO: use <=> and
-  // std::three_way_comparable once we support C++20 everywhere.
+  // Compare two elements of this lattice.
   {
     lattice.compare(constElem, constElem)
   } noexcept -> std::same_as<LatticeComparison>;
@@ -77,13 +72,6 @@ concept FullLattice =
     // it was not already a lower bound of `constElem`.
     { lattice.meet(elem, constElem) } noexcept -> std::same_as<bool>;
   };
-
-#else // __cplusplus >= 202002L
-
-#define Lattice typename
-#define FullLattice typename
-
-#endif // __cplusplus >= 202002L
 
 } // namespace wasm::analysis
 

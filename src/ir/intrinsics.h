@@ -86,7 +86,7 @@ public:
   // Later passes will then turn that into a direct call and further optimize
   // things.
   bool isCallWithoutEffects(Function* func);
-  Call* isCallWithoutEffects(Expression* curr);
+  bool isCallWithoutEffects(Call* curr);
 
   // Check if an instruction is the wasm/JS interop configureAll builtin. Such
   // calls have a second parameter which is an array of function references,
@@ -141,8 +141,8 @@ public:
   }
 
   // Given a call in a function, return all the annotations for it. The call may
-  // be annotated itself (which takes precedence), or the function it calls be
-  // annotated.
+  // be annotated itself (which takes precedence), or the function it calls may
+  // be annotated.
   CodeAnnotation getCallAnnotations(Call* call, Function* func) {
     // Combine annotations from the call itself and from the called function.
     auto ret = getAnnotations(call, func);
@@ -167,6 +167,12 @@ public:
       }
       if (!ret.idempotent) {
         ret.idempotent = funcAnnotations.idempotent;
+      }
+      if (!ret.toolchainInline) {
+        ret.toolchainInline = funcAnnotations.toolchainInline;
+      }
+      if (!ret.noReturn) {
+        ret.noReturn = funcAnnotations.noReturn;
       }
     }
 

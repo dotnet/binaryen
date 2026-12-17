@@ -97,11 +97,51 @@ bool isTableExported(Module& wasm) {
 
 bool hasActiveSegments(Module& wasm) {
   for (Index i = 0; i < wasm.dataSegments.size(); i++) {
-    if (!wasm.dataSegments[i]->isPassive) {
+    if (wasm.dataSegments[i]->isActive()) {
       return true;
     }
   }
   return false;
+}
+
+bool hasMemoryGrow(Module& wasm) {
+  for (auto& func : wasm.functions) {
+    if (!func->imported() && func->body &&
+        FindAll<MemoryGrow>(func->body).has()) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool isMemoryExported(Module& wasm) {
+  if (wasm.memories.empty()) {
+    return false;
+  }
+  for (auto& ex : wasm.exports) {
+    if (ex->kind == ExternalKind::Memory &&
+        *ex->getInternalName() == wasm.memories[0]->name) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool canMemoryGrowExternally(Module& wasm) {
+  if (wasm.memories.empty()) {
+    return false;
+  }
+  if (wasm.memories[0]->max <= wasm.memories[0]->initial) {
+    return false;
+  }
+  return wasm.memories[0]->imported() || isMemoryExported(wasm);
+}
+
+bool needsMemoryGrow(Module& wasm) {
+  if (wasm.memories.empty()) {
+    return false;
+  }
+  return hasMemoryGrow(wasm) || canMemoryGrowExternally(wasm);
 }
 
 bool needsBufferView(Module& wasm) {
@@ -126,7 +166,7 @@ bool needsBufferView(Module& wasm) {
   return need;
 }
 
-IString stringToIString(std::string str) { return IString(str.c_str(), false); }
+IString stringToIString(std::string str) { return IString(str.c_str()); }
 
 // Used when taking a wasm name and generating a JS identifier. Each scope here
 // is used to ensure that all names have a unique name but the same wasm name
@@ -215,8 +255,7 @@ public:
       auto index = temps[type]++;
       ret = IString((std::string("wasm2js_") + type.toString() + "$" +
                      std::to_string(index))
-                      .c_str(),
-                    false);
+                      .c_str());
       ret = fromName(ret, NameScope::Local);
     }
     if (func->localIndices.find(ret) == func->localIndices.end()) {
@@ -339,14 +378,6 @@ private:
 };
 
 Ref Wasm2JSBuilder::processWasm(Module* wasm, Name funcName) {
-  // Scan the wasm for important things.
-  for (auto& exp : wasm->exports) {
-    if (exp->kind == ExternalKind::Function) {
-      functionsCallableFromOutside.insert(*exp->getInternalName());
-    }
-  }
-  ElementUtils::iterAllElementFunctionNames(
-    wasm, [&](Name name) { functionsCallableFromOutside.insert(name); });
 
   // Collect passive data segment indices.
   for (Index i = 0; i < wasm->dataSegments.size(); ++i) {
@@ -361,9 +392,6 @@ Ref Wasm2JSBuilder::processWasm(Module* wasm, Name funcName) {
   // First, do the lowering to a JS-friendly subset.
   {
     PassRunner runner(wasm, options);
-    if (flags.emscripten) {
-      runner.add("llvm-nontrapping-fptoint-lowering");
-    }
     // TODO: only legalize if necessary - emscripten would already do so, and
     //       likely other toolchains. but spec test suite needs that.
     runner.add("legalize-js-interface");
@@ -423,11 +451,20 @@ Ref Wasm2JSBuilder::processWasm(Module* wasm, Name funcName) {
     runner.run();
   }
 
+  // Scan the wasm for functions callable from outside.
+  for (auto& exp : wasm->exports) {
+    if (exp->kind == ExternalKind::Function) {
+      functionsCallableFromOutside.insert(*exp->getInternalName());
+    }
+  }
+  ElementUtils::iterAllElementFunctionNames(
+    wasm, [&](Name name) { functionsCallableFromOutside.insert(name); });
+
   if (flags.symbolsFile.size() > 0) {
     Output out(flags.symbolsFile, wasm::Flags::Text);
     Index i = 0;
     for (auto& func : wasm->functions) {
-      out.getStream() << i++ << ':' << func->name.str << '\n';
+      out.getStream() << i++ << ':' << func->name.view() << '\n';
     }
   }
 
@@ -465,7 +502,7 @@ Ref Wasm2JSBuilder::processWasm(Module* wasm, Name funcName) {
 
       // If memory is growable, override the imported memory's grow method to
       // ensure so that when grow is called from the output it works as expected
-      if (wasm->memories[0]->max > wasm->memories[0]->initial) {
+      if (canMemoryGrowExternally(*wasm)) {
         asmFunc[3]->push_back(
           ValueBuilder::makeStatement(ValueBuilder::makeBinary(
             ValueBuilder::makeDot(ValueBuilder::makeName("memory"),
@@ -600,7 +637,7 @@ void Wasm2JSBuilder::addBasics(Ref ast, Module* wasm) {
 
 static bool needsQuoting(Name name) {
   auto mangled = asmangle(name.toString());
-  return mangled != name.str;
+  return mangled != name.view();
 }
 
 void Wasm2JSBuilder::ensureModuleVar(Ref ast, const Importable& imp) {
@@ -1587,7 +1624,7 @@ Ref Wasm2JSBuilder::processExpression(Expression* curr,
           std::ostringstream out;
           out << lo << "," << hi;
           std::string os = out.str();
-          IString name(os.c_str(), false);
+          IString name(os.c_str());
           return ValueBuilder::makeName(name);
         }
         case Type::f32: {
@@ -1960,6 +1997,14 @@ Ref Wasm2JSBuilder::processExpression(Expression* curr,
       return makeJsCoercion(ret, wasmToJsType(curr->type));
     }
 
+    Ref visitWideIntAddSub(WideIntAddSub* curr) {
+      WASM_UNREACHABLE("wide arithmetic is not supported by wasm2js");
+    }
+
+    Ref visitWideIntMul(WideIntMul* curr) {
+      WASM_UNREACHABLE("wide arithmetic is not supported by wasm2js");
+    }
+
     Ref visitSelect(Select* curr) {
       // If the condition has effects that interact with the operands, we must
       // reorder it to the start. We must also use locals if the values have
@@ -2019,16 +2064,10 @@ Ref Wasm2JSBuilder::processExpression(Expression* curr,
     }
 
     Ref visitMemoryGrow(MemoryGrow* curr) {
-      if (!module->memories.empty() &&
-          module->memories[0]->max > module->memories[0]->initial) {
-        return ValueBuilder::makeCall(
-          WASM_MEMORY_GROW,
-          makeJsCoercion(visit(curr->delta, EXPRESSION_RESULT),
-                         wasmToJsType(curr->delta->type)));
-      } else {
-        ABI::wasm2js::ensureHelpers(module, ABI::wasm2js::TRAP);
-        return ValueBuilder::makeCall(ABI::wasm2js::TRAP);
-      }
+      return ValueBuilder::makeCall(
+        WASM_MEMORY_GROW,
+        makeJsCoercion(visit(curr->delta, EXPRESSION_RESULT),
+                       wasmToJsType(curr->delta->type)));
     }
 
     Ref visitNop(Nop* curr) { return ValueBuilder::makeToplevel(); }
@@ -2257,8 +2296,10 @@ Ref Wasm2JSBuilder::processExpression(Expression* curr,
       WASM_UNREACHABLE("unimp");
     }
     Ref visitElemDrop(ElemDrop* curr) {
-      unimplemented(curr);
-      WASM_UNREACHABLE("unimp");
+      // Element segments are statically initialized into FUNCTION_TABLE at
+      // module startup, and table.init is not supported in wasm2js, so
+      // elem.drop is a no-op.
+      return ValueBuilder::makeToplevel();
     }
     Ref visitTry(Try* curr) {
       unimplemented(curr);
@@ -2344,7 +2385,15 @@ Ref Wasm2JSBuilder::processExpression(Expression* curr,
       unimplemented(curr);
       WASM_UNREACHABLE("unimp");
     }
-    Ref visitStructNotify(StructNotify* curr) {
+    Ref visitWaitqueueNew(WaitqueueNew* curr) {
+      unimplemented(curr);
+      WASM_UNREACHABLE("unimp");
+    }
+    Ref visitWaitqueueNotify(WaitqueueNotify* curr) {
+      unimplemented(curr);
+      WASM_UNREACHABLE("unimp");
+    }
+    Ref visitPublish(Publish* curr) {
       unimplemented(curr);
       WASM_UNREACHABLE("unimp");
     }
@@ -2510,8 +2559,7 @@ void Wasm2JSBuilder::addMemoryFuncs(Ref ast, Module* wasm) {
       ValueBuilder::makeInt(wasm->memories[0]->pageSizeLog2))));
   ast->push_back(memorySizeFunc);
 
-  if (!wasm->memories.empty() &&
-      wasm->memories[0]->max > wasm->memories[0]->initial) {
+  if (needsMemoryGrow(*wasm)) {
     addMemoryGrowFunc(ast, wasm);
   }
 }
@@ -2548,7 +2596,7 @@ void Wasm2JSBuilder::addMemoryGrowFunc(Ref ast, Module* wasm) {
   Ref block = ValueBuilder::makeBlock();
   Ref condition = ValueBuilder::makeBinary(
     ValueBuilder::makeBinary(ValueBuilder::makeName(IString("oldPages")),
-                             LT,
+                             LE,
                              ValueBuilder::makeName(IString("newPages"))),
     IString("&&"),
     ValueBuilder::makeBinary(
@@ -2567,8 +2615,16 @@ void Wasm2JSBuilder::addMemoryGrowFunc(Ref ast, Module* wasm) {
   }
   memoryGrowFunc[3]->push_back(ValueBuilder::makeIf(condition, block, NULL));
 
+  Ref growBlock = ValueBuilder::makeBlock();
+  Ref growCondition =
+    ValueBuilder::makeBinary(ValueBuilder::makeName(IString("oldPages")),
+                             LT,
+                             ValueBuilder::makeName(IString("newPages")));
+  ValueBuilder::appendToBlock(
+    block, ValueBuilder::makeIf(growCondition, growBlock, NULL));
+
   Ref newBuffer = ValueBuilder::makeVar();
-  ValueBuilder::appendToBlock(block, newBuffer);
+  ValueBuilder::appendToBlock(growBlock, newBuffer);
   ValueBuilder::appendToVar(
     newBuffer,
     IString("newBuffer"),
@@ -2580,7 +2636,7 @@ void Wasm2JSBuilder::addMemoryGrowFunc(Ref ast, Module* wasm) {
         ValueBuilder::makeInt(wasm->memories[0]->pageSizeLog2)))));
 
   Ref newHEAP8 = ValueBuilder::makeVar();
-  ValueBuilder::appendToBlock(block, newHEAP8);
+  ValueBuilder::appendToBlock(growBlock, newHEAP8);
   ValueBuilder::appendToVar(newHEAP8,
                             IString("newHEAP8"),
                             ValueBuilder::makeNew(ValueBuilder::makeCall(
@@ -2588,7 +2644,7 @@ void Wasm2JSBuilder::addMemoryGrowFunc(Ref ast, Module* wasm) {
                               ValueBuilder::makeName(IString("newBuffer")))));
 
   ValueBuilder::appendToBlock(
-    block,
+    growBlock,
     ValueBuilder::makeCall(
       ValueBuilder::makeDot(ValueBuilder::makeName(IString("newHEAP8")),
                             IString("set")),
@@ -2596,7 +2652,7 @@ void Wasm2JSBuilder::addMemoryGrowFunc(Ref ast, Module* wasm) {
 
   auto setHeap = [&](IString name, IString view) {
     ValueBuilder::appendToBlock(
-      block,
+      growBlock,
       ValueBuilder::makeBinary(
         ValueBuilder::makeName(name),
         SET,
@@ -2615,7 +2671,7 @@ void Wasm2JSBuilder::addMemoryGrowFunc(Ref ast, Module* wasm) {
   setHeap(HEAPF64, FLOAT64ARRAY);
 
   ValueBuilder::appendToBlock(
-    block,
+    growBlock,
     ValueBuilder::makeBinary(ValueBuilder::makeName(BUFFER),
                              SET,
                              ValueBuilder::makeName(IString("newBuffer"))));
@@ -2623,7 +2679,7 @@ void Wasm2JSBuilder::addMemoryGrowFunc(Ref ast, Module* wasm) {
   // apply the changes to the memory import
   if (!wasm->memories.empty() && wasm->memories[0]->imported()) {
     ValueBuilder::appendToBlock(
-      block,
+      growBlock,
       ValueBuilder::makeBinary(
         ValueBuilder::makeDot(ValueBuilder::makeName("memory"),
                               ValueBuilder::makeName(BUFFER)),
@@ -2633,14 +2689,18 @@ void Wasm2JSBuilder::addMemoryGrowFunc(Ref ast, Module* wasm) {
 
   if (needsBufferView(*wasm)) {
     ValueBuilder::appendToBlock(
-      block,
+      growBlock,
       ValueBuilder::makeBinary(ValueBuilder::makeName("bufferView"),
                                SET,
                                ValueBuilder::makeName(HEAPU8)));
   }
 
-  memoryGrowFunc[3]->push_back(
+  ValueBuilder::appendToBlock(
+    block,
     ValueBuilder::makeReturn(ValueBuilder::makeName(IString("oldPages"))));
+
+  memoryGrowFunc[3]->push_back(
+    ValueBuilder::makeReturn(ValueBuilder::makeInt(-1)));
 
   ast->push_back(memoryGrowFunc);
 }
@@ -2863,7 +2923,7 @@ void Wasm2JSGlue::emitMemory() {
 
   // If we have passive memory segments, we need to store those.
   for (auto& seg : wasm.dataSegments) {
-    if (seg->isPassive) {
+    if (seg->isPassive()) {
       out << "  var memorySegments = {};\n";
       break;
     }
@@ -2900,7 +2960,7 @@ void Wasm2JSGlue::emitMemory() {
 
   for (Index i = 0; i < wasm.dataSegments.size(); i++) {
     auto& seg = wasm.dataSegments[i];
-    if (seg->isPassive) {
+    if (seg->isPassive()) {
       // Fancy passive segments are decoded into typed arrays on the side, for
       // later copying.
       out << "memorySegments[" << i
@@ -2927,7 +2987,7 @@ void Wasm2JSGlue::emitMemory() {
     out << "function initActiveSegments(imports) {\n";
     for (Index i = 0; i < wasm.dataSegments.size(); i++) {
       auto& seg = wasm.dataSegments[i];
-      if (!seg->isPassive) {
+      if (seg->isActive()) {
         // Plain active segments are decoded directly into the main memory.
         out << "  base64DecodeToExistingUint8Array(bufferView, "
             << globalOffset(*seg) << ", \"" << base64Encode(seg->data)

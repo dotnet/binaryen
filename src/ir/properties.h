@@ -148,103 +148,6 @@ inline Literals getLiterals(const Expression* curr) {
   }
 }
 
-// Check if an expression is a sign-extend, and if so, returns the value
-// that is extended, otherwise nullptr
-inline Expression* getSignExtValue(Expression* curr) {
-  // We only care about i32s here, and ignore i64s, unreachables, etc.
-  if (curr->type != Type::i32) {
-    return nullptr;
-  }
-  if (auto* unary = curr->dynCast<Unary>()) {
-    if (unary->op == ExtendS8Int32 || unary->op == ExtendS16Int32) {
-      return unary->value;
-    }
-    return nullptr;
-  }
-  using namespace Match;
-  int32_t leftShift = 0, rightShift = 0;
-  Expression* extended = nullptr;
-  if (matches(curr,
-              binary(ShrSInt32,
-                     binary(ShlInt32, any(&extended), i32(&leftShift)),
-                     i32(&rightShift))) &&
-      leftShift == rightShift && leftShift != 0) {
-    return extended;
-  }
-  return nullptr;
-}
-
-// gets the size of the sign-extended value
-inline Index getSignExtBits(Expression* curr) {
-  assert(curr->type == Type::i32);
-  if (auto* unary = curr->dynCast<Unary>()) {
-    switch (unary->op) {
-      case ExtendS8Int32:
-        return 8;
-      case ExtendS16Int32:
-        return 16;
-      default:
-        WASM_UNREACHABLE("invalid unary operation");
-    }
-  } else {
-    auto* rightShift = curr->cast<Binary>()->right;
-    return 32 - Bits::getEffectiveShifts(rightShift);
-  }
-}
-
-// Check if an expression is almost a sign-extend: perhaps the inner shift
-// is too large. We can split the shifts in that case, which is sometimes
-// useful (e.g. if we can remove the signext)
-inline Expression* getAlmostSignExt(Expression* curr) {
-  using namespace Match;
-  int32_t leftShift = 0, rightShift = 0;
-  Expression* extended = nullptr;
-  if (matches(curr,
-              binary(ShrSInt32,
-                     binary(ShlInt32, any(&extended), i32(&leftShift)),
-                     i32(&rightShift))) &&
-      Bits::getEffectiveShifts(rightShift, Type::i32) <=
-        Bits::getEffectiveShifts(leftShift, Type::i32) &&
-      rightShift != 0) {
-    return extended;
-  }
-  return nullptr;
-}
-
-// gets the size of the almost sign-extended value, as well as the
-// extra shifts, if any
-inline Index getAlmostSignExtBits(Expression* curr, Index& extraLeftShifts) {
-  auto* leftShift = curr->cast<Binary>()->left->cast<Binary>()->right;
-  auto* rightShift = curr->cast<Binary>()->right;
-  extraLeftShifts =
-    Bits::getEffectiveShifts(leftShift) - Bits::getEffectiveShifts(rightShift);
-  return getSignExtBits(curr);
-}
-
-// Check if an expression is a zero-extend, and if so, returns the value
-// that is extended, otherwise nullptr
-inline Expression* getZeroExtValue(Expression* curr) {
-  // We only care about i32s here, and ignore i64s, unreachables, etc.
-  if (curr->type != Type::i32) {
-    return nullptr;
-  }
-  using namespace Match;
-  int32_t mask = 0;
-  Expression* extended = nullptr;
-  if (matches(curr, binary(AndInt32, any(&extended), i32(&mask))) &&
-      Bits::getMaskedBits(mask) != 0) {
-    return extended;
-  }
-  return nullptr;
-}
-
-// gets the size of the sign-extended value
-inline Index getZeroExtBits(Expression* curr) {
-  assert(curr->type == Type::i32);
-  int32_t mask = curr->cast<Binary>()->right->cast<Const>()->value.geti32();
-  return Bits::getMaskedBits(mask);
-}
-
 // Returns a falling-through value, that is, it looks through a local.tee
 // and other operations that receive a value and let it flow through them. If
 // there is no value falling through, returns the node itself (as that is the
@@ -316,8 +219,8 @@ inline Expression** getImmediateFallthroughPtr(
     // know the fallthrough in that case.
     if (br->condition && br->value &&
         behavior == FallthroughBehavior::AllowTeeBrIf &&
-        EffectAnalyzer::canReorder(
-          passOptions, module, br->condition, br->value)) {
+        !EffectAnalyzer::orderedBefore(
+          passOptions, module, br->value, br->condition)) {
       return &br->value;
     }
   } else if (auto* tryy = curr->dynCast<Try>()) {
@@ -325,7 +228,10 @@ inline Expression** getImmediateFallthroughPtr(
       return &tryy->body;
     }
   } else if (auto* as = curr->dynCast<RefCast>()) {
-    return &as->ref;
+    if (!as->desc || (!EffectAnalyzer::orderedBefore(
+                       passOptions, module, as->ref, as->desc))) {
+      return &as->ref;
+    }
   } else if (auto* as = curr->dynCast<RefAs>()) {
     // Extern conversions are not casts and actually produce new values.
     // Treating them as fallthroughs would lead to misoptimizations of
@@ -334,7 +240,12 @@ inline Expression** getImmediateFallthroughPtr(
       return &as->value;
     }
   } else if (auto* br = curr->dynCast<BrOn>()) {
-    return &br->ref;
+    if (!br->desc || (!EffectAnalyzer::orderedBefore(
+                       passOptions, module, br->ref, br->desc))) {
+      return &br->ref;
+    }
+  } else if (auto* pub = curr->dynCast<Publish>()) {
+    return &pub->ref;
   }
   return currp;
 }
@@ -490,48 +401,36 @@ inline bool canEmitSelectWithArms(Expression* ifTrue, Expression* ifFalse) {
   return ifTrue->type.isSingle() && ifFalse->type.isSingle();
 }
 
-// If this instruction accesses memory or the heap, or otherwise participates in
-// shared memory synchronization, return the memory order corresponding to the
-// kind of synchronization it does. Return MemoryOrder::Unordered if there is no
-// synchronization. Does not look at children.
-inline MemoryOrder getMemoryOrder(Expression* curr) {
-  if (auto* get = curr->dynCast<StructGet>()) {
-    return get->order;
-  }
-  if (auto* set = curr->dynCast<StructSet>()) {
-    return set->order;
-  }
-  if (auto* load = curr->dynCast<Load>()) {
-    return load->order;
-  }
-  if (auto* store = curr->dynCast<Store>()) {
-    return store->order;
-  }
-  if (auto* rmw = curr->dynCast<AtomicRMW>()) {
-    return rmw->order;
-  }
-  if (auto* cmpxchg = curr->dynCast<AtomicCmpxchg>()) {
-    return cmpxchg->order;
-  }
-  if (curr->is<AtomicWait>() || curr->is<AtomicNotify>() ||
-      curr->is<AtomicFence>()) {
-    return MemoryOrder::SeqCst;
-  }
-  return MemoryOrder::Unordered;
-}
-
 // Whether this instruction will be unwritable in the text and binary formats
-// because it requires a type index immediate giving the type of a child that
-// has unreachable or null type, and therefore does not have a type index.
+// because it requires a type index immediate computed from an expression with
+// unreachable or null type, and therefore no type index.
 inline bool hasUnwritableTypeImmediate(Expression* curr) {
 #define DELEGATE_ID curr->_id
 
 #define DELEGATE_FIELD_IMMEDIATE_TYPED_CHILD(id, field)                        \
   if (curr->cast<id>()->field) {                                               \
     auto type = curr->cast<id>()->field->type;                                 \
-    if (type == Type::unreachable || type.isNull()) {                          \
+    if (type == Type::unreachable || type.isBottomRef()) {                     \
       return true;                                                             \
     }                                                                          \
+  }
+
+#define DELEGATE_IMMEDIATE_TYPED_RESULT(id)                                    \
+  if (curr->type == Type::unreachable) {                                       \
+    if constexpr (id::SpecificId == Expression::Id::RefCastId) {               \
+      auto* cast = curr->cast<RefCast>();                                      \
+      if (!cast->desc) {                                                       \
+        return true;                                                           \
+      }                                                                        \
+      if (!cast->desc->type.isRef()) {                                         \
+        return true;                                                           \
+      }                                                                        \
+      if (!cast->desc->type.getHeapType().getDescribedType()) {                \
+        return true;                                                           \
+      }                                                                        \
+      return false;                                                            \
+    }                                                                          \
+    return true;                                                               \
   }
 
 #define DELEGATE_FIELD_CHILD(id, field)

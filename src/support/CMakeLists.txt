@@ -7,8 +7,10 @@ set(support_SOURCES
   debug.cpp
   dfa_minimization.cpp
   file.cpp
+  int128.cpp
   intervals.cpp
   istring.cpp
+  js-embedded-module.cpp
   json.cpp
   name.cpp
   path.cpp

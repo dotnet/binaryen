@@ -63,6 +63,11 @@ struct TableType {
   Limits limits;
 };
 
+enum class DefKind {
+  ImportDesc,
+  Definition,
+};
+
 // The location, possible name, and index in the respective module index space
 // of a module-level definition in the input.
 struct DefPos {
@@ -70,6 +75,7 @@ struct DefPos {
   Index pos;
   Index index;
   std::vector<Annotation> annotations;
+  DefKind kind;
 };
 
 struct GlobalType {
@@ -122,6 +128,8 @@ struct NullTypeParserCtx {
   HeapTypeT makeNofuncType(Shareability) { return Ok{}; }
   HeapTypeT makeNoexnType(Shareability) { return Ok{}; }
   HeapTypeT makeNocontType(Shareability) { return Ok{}; }
+  HeapTypeT makeWaitqueueType(Shareability) { return Ok{}; }
+  HeapTypeT makeNowaitqueueType(Shareability) { return Ok{}; }
 
   TypeT makeI32() { return Ok{}; }
   TypeT makeI64() { return Ok{}; }
@@ -150,7 +158,6 @@ struct NullTypeParserCtx {
 
   StorageT makeI8() { return Ok{}; }
   StorageT makeI16() { return Ok{}; }
-  StorageT makeWaitQueue() { return Ok{}; }
   StorageT makeStorageType(TypeT) { return Ok{}; }
 
   FieldT makeFieldType(StorageT, Mutability) { return Ok{}; }
@@ -263,6 +270,12 @@ template<typename Ctx> struct TypeParserCtx {
   HeapTypeT makeNocontType(Shareability share) {
     return HeapTypes::nocont.getBasic(share);
   }
+  HeapTypeT makeWaitqueueType(Shareability share) {
+    return HeapTypes::sharedWaitqueue.getBasic(share);
+  }
+  HeapTypeT makeNowaitqueueType(Shareability share) {
+    return HeapTypes::sharedNowaitqueue.getBasic(share);
+  }
 
   HeapTypeT makeExact(HeapTypeT type) {
     type.exactness = Exact;
@@ -308,7 +321,6 @@ template<typename Ctx> struct TypeParserCtx {
 
   StorageT makeI8() { return Field(Field::i8, Immutable); }
   StorageT makeI16() { return Field(Field::i16, Immutable); }
-  StorageT makeWaitQueue() { return Field(Field::WaitQueue, Immutable); }
   StorageT makeStorageType(TypeT type) { return Field(type, Immutable); }
 
   FieldT makeFieldType(FieldT field, Mutability mutability) {
@@ -476,6 +488,15 @@ struct NullInstrParserCtx {
   Result<> makeBinary(Index, const std::vector<Annotation>&, BinaryOp) {
     return Ok{};
   }
+  Result<>
+  makeWideIntAddSub(Index, const std::vector<Annotation>&, WideIntAddSubOp) {
+    return Ok{};
+  }
+
+  Result<> makeWideIntMul(Index, const std::vector<Annotation>&, WideIntMulOp) {
+    return Ok{};
+  }
+
   Result<> makeUnary(Index, const std::vector<Annotation>&, UnaryOp) {
     return Ok{};
   }
@@ -569,14 +590,19 @@ struct NullInstrParserCtx {
                      MemoryOrder) {
     return Ok{};
   }
-  template<typename HeapTypeT>
-  Result<> makeArrayLoad(
-    Index, const std::vector<Annotation>&, Type, int, bool, HeapTypeT) {
+  template<typename MemargT, typename HeapTypeT>
+  Result<> makeArrayLoad(Index,
+                         const std::vector<Annotation>&,
+                         Type,
+                         int,
+                         bool,
+                         MemargT,
+                         HeapTypeT) {
     return Ok{};
   }
-  template<typename HeapTypeT>
-  Result<>
-  makeArrayStore(Index, const std::vector<Annotation>&, Type, int, HeapTypeT) {
+  template<typename MemargT, typename HeapTypeT>
+  Result<> makeArrayStore(
+    Index, const std::vector<Annotation>&, Type, int, MemargT, HeapTypeT) {
     return Ok{};
   }
   Result<> makeAtomicRMW(Index,
@@ -608,10 +634,11 @@ struct NullInstrParserCtx {
                             MemargT) {
     return Ok{};
   }
-  Result<> makeAtomicFence(Index, const std::vector<Annotation>&) {
+  Result<> makeAtomicFence(Index, const std::vector<Annotation>&, MemoryOrder) {
     return Ok{};
   }
   Result<> makePause(Index, const std::vector<Annotation>&) { return Ok{}; }
+  Result<> makePublish(Index, const std::vector<Annotation>&) { return Ok{}; }
   Result<> makeSIMDExtract(Index,
                            const std::vector<Annotation>&,
                            SIMDExtractOp,
@@ -816,11 +843,10 @@ struct NullInstrParserCtx {
   makeStructWait(Index, const std::vector<Annotation>&, HeapTypeT, FieldIdxT) {
     return Ok{};
   }
-  template<typename HeapTypeT>
-  Result<> makeStructNotify(Index,
-                            const std::vector<Annotation>&,
-                            HeapTypeT,
-                            FieldIdxT) {
+  Result<> makeWaitqueueNew(Index, const std::vector<Annotation>&) {
+    return Ok{};
+  }
+  Result<> makeWaitqueueNotify(Index, const std::vector<Annotation>&) {
     return Ok{};
   }
   template<typename HeapTypeT>
@@ -1065,14 +1091,18 @@ struct ParseDeclsCtx : NullTypeParserCtx, NullInstrParserCtx {
   void setSupertype(HeapTypeT) {}
   void finishTypeDef(Name name, Index pos) {
     // TODO: type annotations
-    typeDefs.push_back({name, pos, Index(typeDefs.size()), {}});
+    typeDefs.push_back(
+      {name, pos, Index(typeDefs.size()), {}, DefKind::Definition});
   }
   size_t getRecGroupStartIndex() { return 0; }
   void addRecGroup(Index, size_t) {}
   void finishRectype(Index pos) {
     // TODO: type annotations
-    recTypeDefs.push_back({{}, pos, Index(recTypeDefs.size()), {}});
+    recTypeDefs.push_back(
+      {{}, pos, Index(recTypeDefs.size()), {}, DefKind::Definition});
   }
+
+  bool skipFunctionBody();
 
   Limits makeLimits(uint64_t n, std::optional<uint64_t> m) {
     return Limits{n, m};
@@ -1124,7 +1154,8 @@ struct ParseDeclsCtx : NullTypeParserCtx, NullInstrParserCtx {
                    Exactness exact,
                    std::optional<LocalsT>,
                    std::vector<Annotation>&&,
-                   Index pos);
+                   Index pos,
+                   DefKind kind);
 
   Result<Table*> addTableDecl(Index pos,
                               Name name,
@@ -1135,7 +1166,8 @@ struct ParseDeclsCtx : NullTypeParserCtx, NullInstrParserCtx {
                     ImportNames*,
                     TableType,
                     std::optional<ExprT>,
-                    Index);
+                    Index,
+                    DefKind kind);
 
   // TODO: Record index of implicit elem for use when parsing types and instrs.
   Result<> addImplicitElems(TypeT, ElemListT&& elems);
@@ -1147,7 +1179,8 @@ struct ParseDeclsCtx : NullTypeParserCtx, NullInstrParserCtx {
                      const std::vector<Name>& exports,
                      ImportNames* import,
                      MemType type,
-                     Index pos);
+                     Index pos,
+                     DefKind kind);
 
   Result<> addImplicitData(DataStringT&& data);
 
@@ -1158,14 +1191,15 @@ struct ParseDeclsCtx : NullTypeParserCtx, NullInstrParserCtx {
                      ImportNames* import,
                      GlobalTypeT,
                      std::optional<ExprT>,
-                     Index pos);
+                     Index pos,
+                     DefKind kind);
 
   Result<> addStart(FuncIdxT, Index pos) {
     if (!startDefs.empty()) {
       return Err{"unexpected extra 'start' function"};
     }
     // TODO: start function annotations.
-    startDefs.push_back({{}, pos, 0, {}});
+    startDefs.push_back({{}, pos, 0, {}, DefKind::Definition});
     return Ok{};
   }
 
@@ -1185,7 +1219,8 @@ struct ParseDeclsCtx : NullTypeParserCtx, NullInstrParserCtx {
                   const std::vector<Name>& exports,
                   ImportNames* import,
                   TypeUseT type,
-                  Index pos);
+                  Index pos,
+                  DefKind kind);
 
   Result<> addExport(Index pos, Ok, Name, ExternalKind) {
     exportDefs.push_back(pos);
@@ -1350,6 +1385,7 @@ struct AnnotationParserCtx {
     // overrides the others.
     const Annotation* branchHint = nullptr;
     const Annotation* inlineHint = nullptr;
+    const Annotation* toolchainInlineHint = nullptr;
     for (auto& a : annotations) {
       if (a.kind == Annotations::BranchHint) {
         branchHint = &a;
@@ -1361,6 +1397,10 @@ struct AnnotationParserCtx {
         ret.jsCalled = true;
       } else if (a.kind == Annotations::IdempotentHint) {
         ret.idempotent = true;
+      } else if (a.kind == Annotations::ToolchainInlineHint) {
+        toolchainInlineHint = &a;
+      } else if (a.kind == Annotations::NoReturnHint) {
+        ret.noReturn = true;
       }
     }
 
@@ -1384,25 +1424,36 @@ struct AnnotationParserCtx {
       }
     }
 
-    // Apply the last inline hint, if valid.
-    if (inlineHint) {
-      Lexer lexer(inlineHint->contents);
+    auto parseI7Hint = [&](const Annotation* hint,
+                           const char* name) -> std::optional<uint8_t> {
+      if (!hint) {
+        return {};
+      }
+
+      Lexer lexer(hint->contents);
       if (lexer.empty()) {
-        std::cerr << "warning: empty InlineHint\n";
+        std::cerr << "warning: empty " << name << "\n";
       } else {
         auto str = lexer.takeString();
         if (!str || str->size() != 1) {
-          std::cerr << "warning: invalid InlineHint string\n";
+          std::cerr << "warning: invalid " << name << " string\n";
         } else {
           uint8_t value = (*str)[0];
           if (value > 127) {
-            std::cerr << "warning: invalid InlineHint value\n";
+            std::cerr << "warning: invalid " << name << " value\n";
           } else {
-            ret.inline_ = value;
+            return value;
           }
         }
       }
-    }
+
+      return {};
+    };
+
+    // Apply the last inline hints, if valid.
+    ret.inline_ = parseI7Hint(inlineHint, "InlineHint");
+    ret.toolchainInline =
+      parseI7Hint(toolchainInlineHint, "Toolchain InlineHint");
 
     return ret;
   }
@@ -1501,7 +1552,8 @@ struct ParseModuleTypesCtx : TypeParserCtx<ParseModuleTypesCtx>,
                    Exactness exact,
                    std::optional<LocalsT> locals,
                    std::vector<Annotation>&& annotations,
-                   Index pos) {
+                   Index pos,
+                   DefKind kind) {
     auto& f = wasm.functions[index];
     if (!type.type.isSignature()) {
       return in.err(pos, "expected signature type");
@@ -1531,7 +1583,8 @@ struct ParseModuleTypesCtx : TypeParserCtx<ParseModuleTypesCtx>,
                     ImportNames*,
                     Type ttype,
                     std::optional<ExprT> init,
-                    Index pos) {
+                    Index pos,
+                    DefKind kind) {
     auto& t = wasm.tables[index];
     if (!ttype.isRef()) {
       return in.err(pos, "expected reference type");
@@ -1547,8 +1600,12 @@ struct ParseModuleTypesCtx : TypeParserCtx<ParseModuleTypesCtx>,
     return Ok{};
   }
 
-  Result<>
-  addMemory(Name, const std::vector<Name>&, ImportNames*, MemTypeT, Index) {
+  Result<> addMemory(Name,
+                     const std::vector<Name>&,
+                     ImportNames*,
+                     MemTypeT,
+                     Index,
+                     DefKind kind) {
     return Ok{};
   }
 
@@ -1559,7 +1616,8 @@ struct ParseModuleTypesCtx : TypeParserCtx<ParseModuleTypesCtx>,
                      ImportNames*,
                      GlobalType type,
                      std::optional<ExprT>,
-                     Index) {
+                     Index,
+                     DefKind kind) {
     auto& g = wasm.globals[index];
     g->mutable_ = type.mutability;
     g->type = type.type;
@@ -1575,8 +1633,12 @@ struct ParseModuleTypesCtx : TypeParserCtx<ParseModuleTypesCtx>,
 
   Result<> addDeclareElem(Name, ElemListT&&, Index) { return Ok{}; }
 
-  Result<>
-  addTag(Name, const std::vector<Name>&, ImportNames*, TypeUse use, Index pos) {
+  Result<> addTag(Name,
+                  const std::vector<Name>&,
+                  ImportNames*,
+                  TypeUse use,
+                  Index pos,
+                  DefKind kind) {
     auto& t = wasm.tags[index];
     if (!use.type.isSignature()) {
       return in.err(pos, "tag type must be a signature");
@@ -1634,16 +1696,10 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
   // The index of the current module element.
   Index index = 0;
 
-  // The current function being parsed, used to create scratch locals, type
-  // local.get, etc.
-  Function* func = nullptr;
-
   IRBuilder irBuilder;
 
   Result<> visitFunctionStart(Function* func) {
-    this->func = func;
-    CHECK_ERR(irBuilder.visitFunctionStart(func));
-    return Ok{};
+    return irBuilder.visitFunctionStart(func);
   }
 
   ParseDefsCtx(
@@ -1756,10 +1812,10 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
   }
 
   Result<Index> getLocalFromIdx(uint32_t idx) {
-    if (!func) {
+    if (!irBuilder.getFunction()) {
       return in.err("cannot access locals outside of a function");
     }
-    if (idx >= func->getNumLocals()) {
+    if (idx >= irBuilder.getNumDeclaredLocals()) {
       return in.err("local index out of bounds");
     }
     return idx;
@@ -1780,13 +1836,18 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
   }
 
   Result<Index> getLocalFromName(Name name) {
+    auto* func = irBuilder.getFunction();
     if (!func) {
       return in.err("cannot access locals outside of a function");
     }
     if (!func->hasLocalIndex(name)) {
       return in.err("local $" + name.toString() + " does not exist");
     }
-    return func->getLocalIndex(name);
+    auto index = func->getLocalIndex(name);
+    if (index >= irBuilder.getNumDeclaredLocals()) {
+      return in.err("local $" + name.toString() + " does not exist");
+    }
+    return index;
   }
 
   Result<Name> getGlobalFromIdx(uint32_t idx) {
@@ -1891,7 +1952,8 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
                    Exactness,
                    std::optional<LocalsT>,
                    std::vector<Annotation>&&,
-                   Index) {
+                   Index,
+                   DefKind) {
     return Ok{};
   }
 
@@ -1900,10 +1962,11 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
                     ImportNames*,
                     TableTypeT,
                     std::optional<ExprT>,
-                    Index);
+                    Index,
+                    DefKind);
 
-  Result<>
-  addMemory(Name, const std::vector<Name>&, ImportNames*, TableTypeT, Index) {
+  Result<> addMemory(
+    Name, const std::vector<Name>&, ImportNames*, TableTypeT, Index, DefKind) {
     return Ok{};
   }
 
@@ -1912,7 +1975,8 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
                      ImportNames*,
                      GlobalTypeT,
                      std::optional<ExprT> exp,
-                     Index);
+                     Index,
+                     DefKind);
 
   Result<> addStart(Name name, Index pos) {
     wasm.start = name;
@@ -1936,8 +2000,8 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
   Result<>
   addData(Name, Name* mem, std::optional<ExprT> offset, DataStringT, Index pos);
 
-  Result<>
-  addTag(Name, const std::vector<Name>, ImportNames*, TypeUseT, Index) {
+  Result<> addTag(
+    Name, const std::vector<Name>, ImportNames*, TypeUseT, Index, DefKind) {
     return Ok{};
   }
 
@@ -1947,15 +2011,6 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
     }
     wasm.addExport(builder.makeExport(name, value, kind));
     return Ok{};
-  }
-
-  Result<Index> addScratchLocal(Index pos, Type type) {
-    if (!func) {
-      return in.err(pos,
-                    "scratch local required, but there is no function context");
-    }
-    Name name = Names::getValidLocalName(*func, "scratch");
-    return Builder::addVar(func, name, type);
   }
 
   Result<Expression*> makeExpr() { return withLoc(irBuilder.build()); }
@@ -1983,77 +2038,79 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
   }
 
   void setSrcLoc(const std::vector<Annotation>& annotations) {
-    const Annotation* annotation = nullptr;
+    bool hasSrcAnnotation = false;
+    Function::DebugLocations locs;
     for (auto& a : annotations) {
-      if (a.kind.str == std::string_view("src")) {
-        annotation = &a;
+      if (a.kind.view() != std::string_view("src")) {
+        continue;
       }
-    }
-    if (!annotation) {
-      return;
-    }
-    Lexer lexer(annotation->contents);
-    if (lexer.empty()) {
-      irBuilder.setDebugLocation(std::nullopt);
-      return;
-    }
+      hasSrcAnnotation = true;
+      Lexer lexer(a.contents);
+      if (lexer.empty()) {
+        locs.clear();
+        continue;
+      }
 
-    auto contents = lexer.next();
+      auto contents = lexer.next();
 
-    auto fileSize = contents.find(':');
-    if (fileSize == 0 || fileSize == contents.npos) {
-      return;
-    }
-    auto file = contents.substr(0, fileSize);
-    contents = contents.substr(fileSize + 1);
-
-    auto lineSize = contents.find(':');
-    if (lineSize == contents.npos) {
-      return;
-    }
-    lexer = Lexer(contents.substr(0, lineSize));
-    auto line = lexer.takeU32();
-    if (!line || !lexer.empty()) {
-      return;
-    }
-    contents = contents.substr(lineSize + 1);
-
-    auto colSize = contents.find(':');
-    if (colSize == contents.npos) {
-      colSize = contents.size();
-      if (colSize == 0) {
+      auto fileSize = contents.find(':');
+      if (fileSize == 0 || fileSize == contents.npos) {
         return;
       }
+      auto file = contents.substr(0, fileSize);
+      contents = contents.substr(fileSize + 1);
+
+      auto lineSize = contents.find(':');
+      if (lineSize == contents.npos) {
+        return;
+      }
+      lexer = Lexer(contents.substr(0, lineSize));
+      auto line = lexer.takeU32();
+      if (!line || !lexer.empty()) {
+        return;
+      }
+      contents = contents.substr(lineSize + 1);
+
+      auto colSize = contents.find(':');
+      if (colSize == contents.npos) {
+        colSize = contents.size();
+        if (colSize == 0) {
+          return;
+        }
+      }
+      lexer = Lexer(contents.substr(0, colSize));
+      auto col = lexer.takeU32();
+      if (!col) {
+        return;
+      }
+
+      std::optional<BinaryLocation> symbolNameIndex;
+      if (colSize != contents.size()) {
+        contents = contents.substr(colSize + 1);
+        auto symbolName = contents;
+        auto [it, inserted] = debugSymbolNameIndices.insert(
+          {symbolName, debugSymbolNameIndices.size()});
+        if (inserted) {
+          assert(wasm.debugInfoSymbolNames.size() == it->second);
+          wasm.debugInfoSymbolNames.push_back(std::string(symbolName));
+        }
+        symbolNameIndex = it->second;
+      }
+
+      // TODO: If we ever parallelize the parse, access to
+      // `wasm.debugInfoFileNames` will have to be protected by a lock.
+      auto [it, inserted] =
+        debugFileIndices.insert({file, debugFileIndices.size()});
+      if (inserted) {
+        assert(wasm.debugInfoFileNames.size() == it->second);
+        wasm.debugInfoFileNames.push_back(std::string(file));
+      }
+      locs.emplace_back(it->second, *line, *col, symbolNameIndex);
     }
-    lexer = Lexer(contents.substr(0, colSize));
-    auto col = lexer.takeU32();
-    if (!col) {
+    if (!hasSrcAnnotation) {
       return;
     }
-
-    std::optional<BinaryLocation> symbolNameIndex;
-    if (colSize != contents.size()) {
-      contents = contents.substr(colSize + 1);
-      auto symbolName = contents;
-      auto [it, inserted] = debugSymbolNameIndices.insert(
-        {symbolName, debugSymbolNameIndices.size()});
-      if (inserted) {
-        assert(wasm.debugInfoSymbolNames.size() == it->second);
-        wasm.debugInfoSymbolNames.push_back(std::string(symbolName));
-      }
-      symbolNameIndex = it->second;
-    }
-
-    // TODO: If we ever parallelize the parse, access to
-    // `wasm.debugInfoFileNames` will have to be protected by a lock.
-    auto [it, inserted] =
-      debugFileIndices.insert({file, debugFileIndices.size()});
-    if (inserted) {
-      assert(wasm.debugInfoFileNames.size() == it->second);
-      wasm.debugInfoFileNames.push_back(std::string(file));
-    }
-    irBuilder.setDebugLocation(
-      Function::DebugLocation({it->second, *line, *col, symbolNameIndex}));
+    irBuilder.setDebugLocation(locs);
   }
 
   Result<> makeBlock(Index pos,
@@ -2155,6 +2212,18 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
                       const std::vector<Annotation>& annotations,
                       BinaryOp op) {
     return withLoc(pos, irBuilder.makeBinary(op));
+  }
+
+  Result<> makeWideIntAddSub(Index pos,
+                             const std::vector<Annotation>& annotations,
+                             WideIntAddSubOp op) {
+    return withLoc(pos, irBuilder.makeWideIntAddSub(op));
+  }
+
+  Result<> makeWideIntMul(Index pos,
+                          const std::vector<Annotation>& annotations,
+                          WideIntMulOp op) {
+    return withLoc(pos, irBuilder.makeWideIntMul(op));
   }
 
   Result<>
@@ -2320,8 +2389,9 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
     auto m = getMemory(pos, mem);
     CHECK_ERR(m);
     if (isAtomic) {
-      return withLoc(
-        pos, irBuilder.makeAtomicLoad(bytes, memarg.offset, type, *m, order));
+      return withLoc(pos,
+                     irBuilder.makeAtomicLoad(
+                       bytes, memarg.offset, memarg.align, type, *m, order));
     }
     return withLoc(pos,
                    irBuilder.makeLoad(
@@ -2339,8 +2409,9 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
     auto m = getMemory(pos, mem);
     CHECK_ERR(m);
     if (isAtomic) {
-      return withLoc(
-        pos, irBuilder.makeAtomicStore(bytes, memarg.offset, type, *m, order));
+      return withLoc(pos,
+                     irBuilder.makeAtomicStore(
+                       bytes, memarg.offset, memarg.align, type, *m, order));
     }
     return withLoc(
       pos, irBuilder.makeStore(bytes, memarg.offset, memarg.align, type, *m));
@@ -2351,17 +2422,23 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
                          Type type,
                          int bytes,
                          bool signed_,
+                         Memarg memarg,
                          HeapTypeT arrayType) {
-    return withLoc(pos,
-                   irBuilder.makeArrayLoad(arrayType, bytes, signed_, type));
+    return withLoc(
+      pos,
+      irBuilder.makeArrayLoad(
+        arrayType, bytes, signed_, memarg.offset, memarg.align, type));
   }
 
   Result<> makeArrayStore(Index pos,
                           const std::vector<Annotation>& annotations,
                           Type type,
                           int bytes,
+                          Memarg memarg,
                           HeapTypeT arrayType) {
-    return withLoc(pos, irBuilder.makeArrayStore(arrayType, bytes, type));
+    return withLoc(pos,
+                   irBuilder.makeArrayStore(
+                     arrayType, bytes, memarg.offset, memarg.align, type));
   }
 
   Result<> makeAtomicRMW(Index pos,
@@ -2374,8 +2451,9 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
                          MemoryOrder order) {
     auto m = getMemory(pos, mem);
     CHECK_ERR(m);
-    return withLoc(
-      pos, irBuilder.makeAtomicRMW(op, bytes, memarg.offset, type, *m, order));
+    return withLoc(pos,
+                   irBuilder.makeAtomicRMW(
+                     op, bytes, memarg.offset, memarg.align, type, *m, order));
   }
 
   Result<> makeAtomicCmpxchg(Index pos,
@@ -2387,8 +2465,9 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
                              MemoryOrder order) {
     auto m = getMemory(pos, mem);
     CHECK_ERR(m);
-    return withLoc(
-      pos, irBuilder.makeAtomicCmpxchg(bytes, memarg.offset, type, *m, order));
+    return withLoc(pos,
+                   irBuilder.makeAtomicCmpxchg(
+                     bytes, memarg.offset, memarg.align, type, *m, order));
   }
 
   Result<> makeAtomicWait(Index pos,
@@ -2398,7 +2477,8 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
                           Memarg memarg) {
     auto m = getMemory(pos, mem);
     CHECK_ERR(m);
-    return withLoc(pos, irBuilder.makeAtomicWait(type, memarg.offset, *m));
+    return withLoc(
+      pos, irBuilder.makeAtomicWait(type, memarg.offset, memarg.align, *m));
   }
 
   Result<> makeAtomicNotify(Index pos,
@@ -2407,16 +2487,22 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
                             Memarg memarg) {
     auto m = getMemory(pos, mem);
     CHECK_ERR(m);
-    return withLoc(pos, irBuilder.makeAtomicNotify(memarg.offset, *m));
+    return withLoc(pos,
+                   irBuilder.makeAtomicNotify(memarg.offset, memarg.align, *m));
   }
 
   Result<> makeAtomicFence(Index pos,
-                           const std::vector<Annotation>& annotations) {
-    return withLoc(pos, irBuilder.makeAtomicFence());
+                           const std::vector<Annotation>& annotations,
+                           MemoryOrder order) {
+    return withLoc(pos, irBuilder.makeAtomicFence(order));
   }
 
   Result<> makePause(Index pos, const std::vector<Annotation>& annotations) {
     return withLoc(pos, irBuilder.makePause());
+  }
+
+  Result<> makePublish(Index pos, const std::vector<Annotation>& annotations) {
+    return withLoc(pos, irBuilder.makePublish());
   }
 
   Result<> makeSIMDExtract(Index pos,
@@ -2719,8 +2805,8 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
                     const std::vector<Annotation>& annotations,
                     Index label,
                     BrOnOp op,
-                    Type in = Type::none,
-                    Type out = Type::none) {
+                    std::optional<Type> in = std::nullopt,
+                    std::optional<Type> out = std::nullopt) {
     return withLoc(
       pos,
       irBuilder.makeBrOn(label, op, in, out, parseAnnotations(annotations)));
@@ -2781,11 +2867,14 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
     return withLoc(pos, irBuilder.makeStructWait(type, field));
   }
 
-  Result<> makeStructNotify(Index pos,
-                            const std::vector<Annotation>& annotations,
-                            HeapType type,
-                            Index field) {
-    return withLoc(pos, irBuilder.makeStructNotify(type, field));
+  Result<> makeWaitqueueNew(Index pos,
+                            const std::vector<Annotation>& annotations) {
+    return withLoc(pos, irBuilder.makeWaitqueueNew());
+  }
+
+  Result<> makeWaitqueueNotify(Index pos,
+                               const std::vector<Annotation>& annotations) {
+    return withLoc(pos, irBuilder.makeWaitqueueNotify());
   }
 
   Result<> makeArrayNew(Index pos,
@@ -2901,8 +2990,7 @@ struct ParseDefsCtx : TypeParserCtx<ParseDefsCtx>, AnnotationParserCtx {
     if (!String::convertWTF8ToWTF16(wtf16, str)) {
       return in.err(pos, "invalid string constant");
     }
-    // TODO: Use wtf16.view() once we have C++20.
-    return withLoc(pos, irBuilder.makeStringConst(wtf16.str()));
+    return withLoc(pos, irBuilder.makeStringConst(wtf16.view()));
   }
 
   Result<> makeStringMeasure(Index pos,

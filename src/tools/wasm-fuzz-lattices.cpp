@@ -36,10 +36,10 @@
 #include "analysis/reaching-definitions-transfer-function.h"
 #include "analysis/transfer-function.h"
 
+#include "fuzzing/fuzzing.h"
+#include "fuzzing/random.h"
 #include "support/bits.h"
 #include "support/command-line.h"
-#include "tools/fuzzing.h"
-#include "tools/fuzzing/random.h"
 
 namespace wasm {
 using RandEngine = std::mt19937_64;
@@ -148,10 +148,8 @@ struct RandomLattice {
   bool join(Element& a, const Element& b) const noexcept;
 };
 
-#if __cplusplus >= 202002L
 static_assert(FullLattice<RandomFullLattice>);
 static_assert(Lattice<RandomLattice>);
-#endif
 
 using ArrayFullLattice = analysis::Array<RandomFullLattice, 2>;
 using ArrayLattice = analysis::Array<RandomLattice, 2>;
@@ -574,7 +572,7 @@ void checkLatticeProperties(Random& rand, bool verbose) {
                   << LatticeComparisonNames[ij]
                   << "\nSecond to third relation: "
                   << LatticeComparisonNames[jk]
-                  << "\nFirst to thrid relation: " << LatticeComparisonNames[ik]
+                  << "\nFirst to third relation: " << LatticeComparisonNames[ik]
                   << "\n";
         }
       }
@@ -672,7 +670,7 @@ void checkLatticeProperties(Random& rand, bool verbose) {
 
 // Utility class which provides methods to check properties of the transfer
 // function and lattice of an analysis.
-template<Lattice L, TransferFunction TxFn> struct AnalysisChecker {
+template<Lattice L, TransferFunction<L> TxFn> struct AnalysisChecker {
   L& lattice;
   TxFn& txfn;
   std::string latticeName;
@@ -886,18 +884,15 @@ RandomFullLattice::Element RandomFullLattice::getTop() const noexcept {
     (const FullLatticeVariant&)*lattice);
 }
 
-// TODO: use std::remove_cvref_t from C++20 instead.
-template<typename T> using bare = std::remove_cv_t<std::remove_reference_t<T>>;
-
 LatticeComparison RandomFullLattice::compare(const Element& a,
                                              const Element& b) const noexcept {
   return std::visit(
     [](const auto& l,
        const auto& elemA,
        const auto& elemB) -> LatticeComparison {
-      using ElemT = typename bare<decltype(l)>::Element;
-      using A = bare<decltype(elemA)>;
-      using B = bare<decltype(elemB)>;
+      using ElemT = typename std::remove_cvref_t<decltype(l)>::Element;
+      using A = std::remove_cvref_t<decltype(elemA)>;
+      using B = std::remove_cvref_t<decltype(elemB)>;
       if constexpr (std::is_same_v<ElemT, A> && std::is_same_v<ElemT, B>) {
         return l.compare(elemA, elemB);
       }
@@ -911,9 +906,9 @@ LatticeComparison RandomFullLattice::compare(const Element& a,
 bool RandomFullLattice::join(Element& a, const Element& b) const noexcept {
   return std::visit(
     [](const auto& l, auto& elemA, const auto& elemB) -> bool {
-      using ElemT = typename bare<decltype(l)>::Element;
-      using A = bare<decltype(elemA)>;
-      using B = bare<decltype(elemB)>;
+      using ElemT = typename std::remove_cvref_t<decltype(l)>::Element;
+      using A = std::remove_cvref_t<decltype(elemA)>;
+      using B = std::remove_cvref_t<decltype(elemB)>;
       if constexpr (std::is_same_v<ElemT, A> && std::is_same_v<ElemT, B>) {
         return l.join(elemA, elemB);
       }
@@ -927,9 +922,9 @@ bool RandomFullLattice::join(Element& a, const Element& b) const noexcept {
 bool RandomFullLattice::meet(Element& a, const Element& b) const noexcept {
   return std::visit(
     [](const auto& l, auto& elemA, const auto& elemB) -> bool {
-      using ElemT = typename bare<decltype(l)>::Element;
-      using A = bare<decltype(elemA)>;
-      using B = bare<decltype(elemB)>;
+      using ElemT = typename std::remove_cvref_t<decltype(l)>::Element;
+      using A = std::remove_cvref_t<decltype(elemA)>;
+      using B = std::remove_cvref_t<decltype(elemB)>;
       if constexpr (std::is_same_v<ElemT, A> && std::is_same_v<ElemT, B>) {
         return l.meet(elemA, elemB);
       }
@@ -952,9 +947,9 @@ LatticeComparison RandomLattice::compare(const Element& a,
     [](const auto& l,
        const auto& elemA,
        const auto& elemB) -> LatticeComparison {
-      using ElemT = typename bare<decltype(l)>::Element;
-      using A = bare<decltype(elemA)>;
-      using B = bare<decltype(elemB)>;
+      using ElemT = typename std::remove_cvref_t<decltype(l)>::Element;
+      using A = std::remove_cvref_t<decltype(elemA)>;
+      using B = std::remove_cvref_t<decltype(elemB)>;
       if constexpr (std::is_same_v<ElemT, A> && std::is_same_v<ElemT, B>) {
         return l.compare(elemA, elemB);
       }
@@ -968,9 +963,9 @@ LatticeComparison RandomLattice::compare(const Element& a,
 bool RandomLattice::join(Element& a, const Element& b) const noexcept {
   return std::visit(
     [](const auto& l, auto& elemA, const auto& elemB) -> bool {
-      using ElemT = typename bare<decltype(l)>::Element;
-      using A = bare<decltype(elemA)>;
-      using B = bare<decltype(elemB)>;
+      using ElemT = typename std::remove_cvref_t<decltype(l)>::Element;
+      using A = std::remove_cvref_t<decltype(elemA)>;
+      using B = std::remove_cvref_t<decltype(elemB)>;
       if constexpr (std::is_same_v<ElemT, A> && std::is_same_v<ElemT, B>) {
         return l.join(elemA, elemB);
       }
@@ -990,7 +985,8 @@ struct Fuzzer {
   // Helper function to run per-function tests. latticeElementSeed is used to
   // generate three lattice elements randomly. It is also used to select which
   // analysis is to be tested for the function.
-  void runOnFunction(Function* func, uint64_t latticeElementSeed) {
+  void
+  runOnFunction(Module* wasm, Function* func, uint64_t latticeElementSeed) {
     RandEngine getFuncRand(latticeElementSeed);
 
     // Fewer bytes are needed to generate three random lattices.
@@ -1002,7 +998,7 @@ struct Fuzzer {
     Random rand(std::move(funcBytes));
     checkLatticeProperties(rand, verbose);
 
-    CFG cfg = CFG::fromFunction(func);
+    CFG cfg = CFG::fromFunction(func, wasm);
 
     switch (rand.upTo(2)) {
       case 0: {
@@ -1035,7 +1031,7 @@ struct Fuzzer {
     }
 
     Module testModule;
-    TranslateToFuzzReader reader(testModule, std::move(bytes));
+    TranslateToFuzzReader reader(FuzzParams(), testModule, std::move(bytes));
     reader.build();
 
     if (verbose) {
@@ -1047,13 +1043,14 @@ struct Fuzzer {
     // If a specific function and lattice element seed is specified, only run
     // that.
     if (latticeElementSeed && funcName) {
-      runOnFunction(testModule.getFunction(*funcName), *latticeElementSeed);
+      runOnFunction(
+        &testModule, testModule.getFunction(*funcName), *latticeElementSeed);
       return;
     }
 
     ModuleUtils::iterDefinedFunctions(testModule, [&](Function* func) {
       uint64_t funcSeed = getRand();
-      runOnFunction(func, funcSeed);
+      runOnFunction(&testModule, func, funcSeed);
     });
   }
 };

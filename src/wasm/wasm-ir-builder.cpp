@@ -14,6 +14,46 @@
  * limitations under the License.
  */
 
+// IRBuilder constructs valid Binaryen IR expression trees from a flat stream of
+// WebAssembly instructions (e.g. from the binary or text parsers).
+//
+// Core Mechanism:
+//
+// - Maintain a stack of control scopes (`ScopeCtx`).
+//
+// - Track an expression stack (`exprStack`) within each scope.
+//
+// - Pop children from `exprStack` (via `ChildPopper`), set them as operands on
+//   the new Expression, and push the Expression back onto `exprStack`.
+//
+// - At scope end (`visitEnd`), the scope's expressions are inserted into the
+//   scope's control flow Expression, which is pushed to the parent scope.
+//
+// There are extra complications necessary to bridge the gap between WebAssembly
+// and Binaryen IR:
+//
+// - Unreachability: When the instructions before an unreachable-typed
+//   Expression would be popped but do not satisfy the parent Expression's type
+//   requirements, they are instead dropped and new `unreachable` instructions
+//   are synthesized instead (`popConstrainedChildren`).
+//
+// - Branch targets: Wasm allows branching to any control structure (if, try,
+//   try_table, loop, block), whereas Binaryen IR branches can target only
+//   `Block` or `Loop`. IRBuilder wraps other control flow structures in
+//   synthetic named `Block`s when targeted by branches (`maybeWrapForLabel`).
+//
+// - Branch values and block inputs: Wasm supports sending extra values with any
+//   branch instruction and also supports input parameters to any control flow
+//   structure. Binaryen IR only supports sending extra values on br and br_if
+//   and never supports input parameters to control flow structures. IRBuilder
+//   lowers away sent values and control flow parameters using scratch locals
+//   and trampoline blocks (`fixLoopWithInput`, `fixExtraOutput`).
+//
+// - Exception handling pops: Wasm EH `catch` blocks implicitly pop exception
+//   payloads from the value stack. `IRBuilder` generates synthetic `Pop`
+//   Expressions and performs fixups for pops within nested blocks
+//   (`handleBlockNestedPops`).
+
 #include <cassert>
 
 #include "ir/child-typer.h"
@@ -23,6 +63,7 @@
 #include "ir/properties.h"
 #include "ir/utils.h"
 #include "wasm-ir-builder.h"
+#include "wasm.h"
 
 #ifndef IR_BUILDER_DEBUG
 #define IR_BUILDER_DEBUG 0
@@ -51,6 +92,13 @@ Result<> validateTypeAnnotation(HeapType type, Expression* child) {
   return validateTypeAnnotation(Type(type, Nullable), child);
 }
 
+Result<> requireNaturalAtomicAlign(Address align, Address natural) {
+  if (align != natural) {
+    return Err{"atomic accesses must have natural alignment"};
+  }
+  return Ok{};
+}
+
 } // anonymous namespace
 
 Result<Index> IRBuilder::addScratchLocal(Type type) {
@@ -61,29 +109,46 @@ Result<Index> IRBuilder::addScratchLocal(Type type) {
   return Builder::addVar(func, name, type);
 }
 
-MaybeResult<IRBuilder::HoistedVal> IRBuilder::hoistLastValue() {
-  auto& stack = getScope().exprStack;
-  int index = stack.size() - 1;
-  for (; index >= 0; --index) {
-    if (stack[index]->type != Type::none) {
+MaybeResult<IRBuilder::HoistedVal> IRBuilder::hoistLastValue(bool greedy) {
+  auto& scope = getScope();
+  auto& stack = scope.exprStack;
+  int valIndex = stack.size() - 1;
+  for (; valIndex >= 0; --valIndex) {
+    if (stack[valIndex]->type != Type::none) {
       break;
     }
   }
-  if (index < 0) {
+  if (valIndex < 0) {
     // There is no value-producing or unreachable expression.
     return {};
   }
-  if (unsigned(index) == stack.size() - 1) {
-    // Value-producing expression already on top of the stack.
-    return HoistedVal{Index(index), nullptr};
-  }
-  auto*& expr = stack[index];
-  if (expr->type == Type::unreachable) {
-    // Make sure the top of the stack also has an unreachable expression.
-    if (stack.back()->type != Type::unreachable) {
-      pushSynthetic(builder.makeUnreachable());
+
+  int hoistIndex = valIndex;
+  if (greedy) {
+    while (hoistIndex > 0 && stack[hoistIndex - 1]->type == Type::none) {
+      --hoistIndex;
     }
-    return HoistedVal{Index(index), nullptr};
+  }
+
+  if (unsigned(valIndex) == stack.size() - 1) {
+    // Value-producing expression already on top of the stack.
+    return HoistedVal{Index(hoistIndex), nullptr};
+  }
+  auto*& expr = stack[valIndex];
+  if (expr->type == Type::unreachable) {
+    // No need for a scratch local to hoist an unreachable.
+    return HoistedVal{Index(hoistIndex), nullptr};
+  }
+  if (auto* get = expr->dynCast<LocalGet>();
+      get && scope.isInputLocal(get->index)) {
+    // Input scratch locals are never modified while their initial `local.get`s
+    // remain on the stack, so we can hoist them directly across subsequent
+    // none-typed expressions without allocating a new scratch local or
+    // packaging those expressions into a block.
+    assert(hoistIndex == valIndex && get->type.isSingle());
+    stack.erase(stack.begin() + valIndex);
+    stack.push_back(get);
+    return HoistedVal{Index(stack.size() - 1), nullptr};
   }
   // Hoist with a scratch local. Normally the scratch local is the same type as
   // the hoisted expression, but we may need to adjust it given the enabled
@@ -99,7 +164,7 @@ MaybeResult<IRBuilder::HoistedVal> IRBuilder::hoistLastValue() {
   expr = builder.makeLocalSet(*scratchIdx, expr);
   auto* get = builder.makeLocalGet(*scratchIdx, type);
   pushSynthetic(get);
-  return HoistedVal{Index(index), get};
+  return HoistedVal{Index(hoistIndex), get};
 }
 
 Result<> IRBuilder::packageHoistedValue(const HoistedVal& hoisted,
@@ -113,17 +178,22 @@ Result<> IRBuilder::packageHoistedValue(const HoistedVal& hoisted,
     // we are synthesizing a block to help us determine later whether we need to
     // run the nested pop fixup.
     scopeStack[0].noteSyntheticBlock();
-    std::vector<Expression*> exprs(scope.exprStack.begin() + hoisted.valIndex,
+    std::vector<Expression*> exprs(scope.exprStack.begin() + hoisted.hoistIndex,
                                    scope.exprStack.end());
     auto* block = builder.makeBlock(exprs, type);
-    scope.exprStack.resize(hoisted.valIndex);
+    scope.exprStack.resize(hoisted.hoistIndex);
     pushSynthetic(block);
   };
 
   auto type = scope.exprStack.back()->type;
+  if (type == Type::none) {
+    // If we did not have a value on top of the stack and did not add a scratch
+    // local, then there must have been an unreachable.
+    type = Type::unreachable;
+  }
 
   if (type.size() == sizeHint || type.size() <= 1) {
-    if (hoisted.get) {
+    if (hoisted.hoistIndex < scope.exprStack.size() - 1) {
       packageAsBlock(type);
     }
     return Ok{};
@@ -201,16 +271,16 @@ Result<Expression*> IRBuilder::build() {
   return expr;
 }
 
-void IRBuilder::setDebugLocation(
-  const std::optional<Function::DebugLocation>& loc) {
-  if (loc) {
-    DBG(std::cerr << "setting debugloc " << loc->fileIndex << ":"
-                  << loc->lineNumber << ":" << loc->columnNumber << "\n";);
+void IRBuilder::setDebugLocation(const Function::DebugLocations& loc) {
+  if (!loc.empty()) {
+    DBG(std::cerr << "setting debugloc " << loc.back().fileIndex << ":"
+                  << loc.back().lineNumber << ":" << loc.back().columnNumber
+                  << "\n";);
   } else {
     DBG(std::cerr << "setting debugloc to none\n";);
   }
-  if (loc) {
-    debugLoc = *loc;
+  if (!loc.empty()) {
+    debugLoc = loc;
   } else {
     debugLoc = NoDebug();
   }
@@ -219,16 +289,17 @@ void IRBuilder::setDebugLocation(
 void IRBuilder::applyDebugLoc(Expression* expr) {
   if (!std::get_if<CanReceiveDebug>(&debugLoc)) {
     if (func) {
-      if (auto* loc = std::get_if<Function::DebugLocation>(&debugLoc)) {
-        DBG(std::cerr << "applying debugloc " << loc->fileIndex << ":"
-                      << loc->lineNumber << ":" << loc->columnNumber
-                      << " to expression " << ShallowExpression{expr} << "\n");
+      if (auto* loc = std::get_if<Function::DebugLocations>(&debugLoc)) {
+        DBG(std::cerr << "applying debugloc " << loc->back().fileIndex << ":"
+                      << loc->back().lineNumber << ":"
+                      << loc->back().columnNumber << " to expression "
+                      << ShallowExpression{expr} << "\n");
         func->debugLocations[expr] = *loc;
       } else {
         assert(std::get_if<NoDebug>(&debugLoc));
         DBG(std::cerr << "applying debugloc to expression "
                       << ShallowExpression{expr} << "\n");
-        func->debugLocations[expr] = std::nullopt;
+        func->debugLocations[expr] = Function::DebugLocations{};
       }
     }
     debugLoc = CanReceiveDebug();
@@ -272,6 +343,8 @@ void IRBuilder::dump() {
       if (tryy->name) {
         std::cerr << " " << tryy->name;
       }
+    } else if (scope.getTryTable()) {
+      std::cerr << "try_table";
     } else {
       WASM_UNREACHABLE("unexpected scope");
     }
@@ -295,7 +368,8 @@ void IRBuilder::dump() {
     std::cerr << ":\n";
 
     for (auto* expr : scope.exprStack) {
-      std::cerr << "    " << ShallowExpression{expr} << "\n";
+      std::cerr << "    " << ShallowExpression{expr} << " (; "
+                << expr->type.toString() << " ;)\n";
     }
   }
 #endif // IR_BUILDER_DEBUG
@@ -345,51 +419,36 @@ struct IRBuilder::ChildPopper
   ChildPopper(IRBuilder& builder) : builder(builder) {}
 
 private:
+  // The stack size at which we are about to pop an unreachable instruction
+  // that we must not pop past because the expressions underneath it do not
+  // have the types we need.
+  std::optional<size_t> unreachableFallbackSize;
+
   Result<> popConstrainedChildren(std::vector<Child>& children) {
     auto& scope = builder.getScope();
-
-    // The index of the shallowest unreachable instruction on the stack, found
-    // by checkNeedsUnreachableFallback.
-    std::optional<size_t> unreachableIndex;
-
-    // Whether popping the children past the unreachable would produce a type
-    // mismatch or try to pop from an empty stack.
-    bool needUnreachableFallback = false;
 
     // We only need to check requirements if there is an unreachable.
     // Otherwise the validator will catch any problems.
     if (scope.unreachable) {
-      needUnreachableFallback =
-        checkNeedsUnreachableFallback(children, unreachableIndex);
+      unreachableFallbackSize = checkNeedsUnreachableFallback(children);
     }
 
     // We have checked all the constraints, so we are ready to pop children.
     for (int i = children.size() - 1; i >= 0; --i) {
-      if (needUnreachableFallback &&
-          scope.exprStack.size() == *unreachableIndex + 1 && i > 0) {
-        // The next item on the stack is the unreachable instruction we must
-        // not pop past. We cannot insert unreachables in front of it because
-        // it might be a branch we actually have to execute, so this next item
-        // must be child 0. But we are not ready to pop child 0 yet, so
-        // synthesize an unreachable instead of popping. The deeper
-        // instructions that would otherwise have been popped will remain on
-        // the stack to become prior children of future expressions or to be
-        // implicitly dropped at the end of the scope.
-        *children[i].childp = builder.builder.makeUnreachable();
-        continue;
-      }
-
-      // Pop a child normally.
-      auto val = pop(children[i].constraint.size());
+      // Pop a child. Pop greedily for children other than the first (i.e. the
+      // last to be popped).
+      bool greedy = i > 0;
+      auto val = pop(children[i].constraint.size(), greedy);
       CHECK_ERR(val);
       *children[i].childp = *val;
     }
     return Ok{};
   }
 
-  bool checkNeedsUnreachableFallback(const std::vector<Child>& children,
-                                     std::optional<size_t>& unreachableIndex) {
+  std::optional<size_t>
+  checkNeedsUnreachableFallback(const std::vector<Child>& children) {
     auto& scope = builder.getScope();
+    std::optional<size_t> unreachableFallbackSize;
 
     // Two-part indices into the stack of available expressions and the vector
     // of requirements, allowing them to move independently with the granularity
@@ -398,6 +457,9 @@ private:
     size_t stackTupleIndex = 0;
     size_t childIndex = children.size();
     size_t childTupleIndex = 0;
+
+    // Whether we are deeper than some concrete expression.
+    bool seenConcrete = false;
 
     // Check whether the values on the stack will be able to meet the given
     // requirements.
@@ -425,7 +487,7 @@ private:
             // the input unreachable instruction is executed first. If we are
             // not reaching past an unreachable, the error will be caught when
             // we pop.
-            return true;
+            return unreachableFallbackSize;
           }
           --stackIndex;
           stackTupleIndex = scope.exprStack[stackIndex]->type.size() - 1;
@@ -440,30 +502,65 @@ private:
       }
 
       // We have an available type and a constraint. Only check constraints if
-      // we are past an unreachable, since otherwise we can leave problems to be
-      // caught by the validator later.
+      // we are deeper than an unreachable, since otherwise we can leave
+      // problems to be caught by the validator later.
       auto type = scope.exprStack[stackIndex]->type[stackTupleIndex];
-      if (unreachableIndex) {
+      if (unreachableFallbackSize) {
         auto constraint = children[childIndex].constraint[childTupleIndex];
         if (!PrincipalType::matches(type, constraint)) {
-          return true;
+          return unreachableFallbackSize;
         }
       }
 
-      // No problems for children after this unreachable.
+      // We may need an unreachable fallback if we find violated constraints in
+      // expressions deeper than this unreachable. Calculate the stack size at
+      // which this unreachable will be the next thing popped. This size is
+      // usually one more than the current index, but if there are no shallower
+      // concrete expressions, then everything down to this unreachable will be
+      // popped at once immediately at the current stack size.
       if (type == Type::unreachable) {
-        unreachableIndex = stackIndex;
+        unreachableFallbackSize =
+          seenConcrete ? stackIndex + 1 : scope.exprStack.size();
+      } else {
+        // We skipped none-typed expressions and this isn't unreachable, so it
+        // must be concrete.
+        assert(type.isConcrete());
+        seenConcrete = true;
       }
     }
-    return false;
+
+    // No unreachable fallback necessary.
+    return std::nullopt;
   }
 
-  Result<Expression*> pop(size_t size) {
+  // If `greedy`, then we will pop additional none-typed expressions that come
+  // before the value-producing expression. The additional expressions will be
+  // packaged into a block with the value-producing expression. This is better
+  // than leaving them on top of the stack, where they will force the use of a
+  // scratch local when the next operand is popped. `greedy` should be used when
+  // popping all children of an expression except the first (i.e. the
+  // last child to be popped). Not being greedy for the last popped child defers
+  // the creation of a block to hold its none-typed predecessors. It may turn
+  // out that such a block is not necessary, for example when the none-typed
+  // expressions can be included directly into a parent block scope.
+  Result<Expression*> pop(size_t size, bool greedy = false) {
     assert(size >= 1);
     auto& scope = builder.getScope();
 
+    if (unreachableFallbackSize &&
+        scope.exprStack.size() == *unreachableFallbackSize && greedy) {
+      // The next item on the stack is the unreachable instruction we must not
+      // pop past. We could pop it as the first child or tuple element, but we
+      // are not ready to pop that yet (since we are popping greedily, we must
+      // not be at the first child), so synthesize an unreachable instead of
+      // popping. The deeper instructions that would otherwise have been popped
+      // will remain on the stack to become prior children of future expressions
+      // or to be implicitly dropped at the end of the scope.
+      return builder.builder.makeUnreachable();
+    }
+
     // Find the suffix of expressions that do not produce values.
-    auto hoisted = builder.hoistLastValue();
+    auto hoisted = builder.hoistLastValue(greedy);
     CHECK_ERR(hoisted);
     if (!hoisted) {
       // There are no expressions that produce values.
@@ -489,7 +586,7 @@ private:
     std::vector<Expression*> elems;
     elems.resize(size);
     for (int i = size - 1; i >= 0; --i) {
-      auto elem = pop(1);
+      auto elem = pop(1, greedy || i > 0);
       CHECK_ERR(elem);
       elems[i] = *elem;
     }
@@ -542,14 +639,6 @@ public:
                            std::optional<HeapType> structType = std::nullopt) {
     std::vector<Child> children;
     ConstraintCollector{builder, children}.visitStructWait(curr, structType);
-    return popConstrainedChildren(children);
-  }
-
-  Result<>
-  visitStructNotify(StructNotify* curr,
-                    std::optional<HeapType> structType = std::nullopt) {
-    std::vector<Child> children;
-    ConstraintCollector{builder, children}.visitStructNotify(curr, structType);
     return popConstrainedChildren(children);
   }
 
@@ -646,6 +735,14 @@ public:
     return popConstrainedChildren(children);
   }
 
+  Result<> visitBrOn(BrOn* curr,
+                     std::optional<Type> in = std::nullopt,
+                     std::optional<Type> out = std::nullopt) {
+    std::vector<Child> children;
+    ConstraintCollector{builder, children}.visitBrOn(curr, in, out);
+    return popConstrainedChildren(children);
+  }
+
   Result<> visitSwitch(Switch* curr,
                        std::optional<Type> labelType = std::nullopt) {
     std::vector<Child> children;
@@ -693,6 +790,17 @@ public:
     std::vector<Child> children;
     ConstraintCollector{builder, children}.visitStackSwitch(curr, ct);
     return popConstrainedChildren(children);
+  }
+
+  Result<std::vector<Expression*>> popInputs(Type inputType) {
+    std::vector<Expression*> inputs(inputType.size());
+    std::vector<Child> children;
+    children.reserve(inputType.size());
+    for (size_t i = 0; i < inputType.size(); ++i) {
+      children.push_back({&inputs[i], {inputType[i]}});
+    }
+    CHECK_ERR(popConstrainedChildren(children));
+    return inputs;
   }
 };
 
@@ -752,12 +860,12 @@ Result<> IRBuilder::visitFunctionStart(Function* func) {
   if (!scopeStack.empty()) {
     return Err{"unexpected start of function"};
   }
-  if (auto* loc = std::get_if<Function::DebugLocation>(&debugLoc)) {
+  if (auto* loc = std::get_if<Function::DebugLocations>(&debugLoc)) {
     func->prologLocation = *loc;
   }
   debugLoc = CanReceiveDebug();
   scopeStack.push_back(ScopeCtx::makeFunc(func));
-  this->func = func;
+  setFunction(func);
 
   if (binaryPos) {
     lastBinaryPos = *binaryPos;
@@ -793,11 +901,64 @@ IRBuilder::visitTryTableStart(TryTable* trytable, Name label, Type inputType) {
   return pushScope(ScopeCtx::makeTryTable(trytable, label, inputType));
 }
 
+Result<> IRBuilder::pushScope(ScopeCtx&& scope) {
+  if (auto label = scope.getOriginalLabel()) {
+    // Assign a fresh label to the scope, if necessary.
+    if (!scope.label) {
+      scope.label = makeFresh(label);
+    }
+    // Record the original label to handle references to it correctly.
+    labelDepths[label].push_back(scopeStack.size() + 1);
+  }
+  if (binaryPos) {
+    scope.startPos = lastBinaryPos;
+    lastBinaryPos = *binaryPos;
+  }
+  bool hasInput = scope.inputType != Type::none;
+  if (hasInput && !scope.isDelimiter()) {
+    auto inputs = ChildPopper{*this}.popInputs(scope.inputType);
+    CHECK_ERR(inputs);
+    scope.inputLocals.reserve(inputs->size());
+    for (size_t i = 0; i < inputs->size(); ++i) {
+      // Reuse the enclosing scope's scratch local rather than allocating a new
+      // one when an input comes directly from an enclosing scope's input. This
+      // is safe even when other inputs for the new scope are copied into new
+      // scratch locals via `local.set`s emitted before the start of this scope
+      // (e.g. due to type widening or newly pushed expressions), because an
+      // enclosing scope's input scratch local is never modified while its
+      // initial `local.get` remains on the stack.
+      auto* input = (*inputs)[i];
+      auto* get = input->dynCast<LocalGet>();
+      bool isInputGet = get && get->type == scope.inputType[i] &&
+                        getScope().isInputLocal(get->index);
+      if (isInputGet) {
+        assert(!scope.isInputLocal(get->index));
+        scope.inputLocals.push_back(get->index);
+      } else {
+        auto scratch = addScratchLocal(scope.inputType[i]);
+        CHECK_ERR(scratch);
+        scope.inputLocals.push_back(*scratch);
+        pushSynthetic(builder.makeLocalSet(*scratch, input));
+      }
+    }
+  }
+  scopeStack.emplace_back(std::move(scope));
+  if (hasInput) {
+    auto& newScope = getScope();
+    for (size_t i = 0; i < newScope.inputLocals.size(); ++i) {
+      pushSynthetic(
+        builder.makeLocalGet(newScope.inputLocals[i], newScope.inputType[i]));
+    }
+  }
+  return Ok{};
+}
+
 Result<Expression*> IRBuilder::finishScope(Block* block) {
 #if IR_BUILDER_DEBUG
-  if (auto* loc = std::get_if<Function::DebugLocation>(&debugLoc)) {
-    std::cerr << "discarding debugloc " << loc->fileIndex << ":"
-              << loc->lineNumber << ":" << loc->columnNumber << "\n";
+  if (auto* loc = std::get_if<Function::DebugLocations>(&debugLoc)) {
+    std::cerr << "discarding debugloc " << loc->back().fileIndex << ":"
+              << loc->back().lineNumber << ":" << loc->back().columnNumber
+              << "\n";
   }
 #endif
   debugLoc = CanReceiveDebug();
@@ -826,6 +987,13 @@ Result<Expression*> IRBuilder::finishScope(Block* block) {
     CHECK_ERR(hoisted);
     if (!hoisted) {
       return Err{"popping from empty stack"};
+    }
+
+    if (scope.exprStack.back()->type == Type::none) {
+      // Nothing was hoisted, which means there must have been an unreachable
+      // buried under none-type expressions. It is not valid to end a concretely
+      // typed block with none-typed expressions, so add an extra unreachable.
+      pushSynthetic(builder.makeUnreachable());
     }
 
     if (type.isTuple()) {
@@ -944,8 +1112,10 @@ Result<> IRBuilder::visitCatch(Name tag) {
   if (binaryPos && func) {
     auto& delimiterLocs = func->delimiterLocations[tryy];
     delimiterLocs[delimiterLocs.size()] = lastBinaryPos - codeSectionOffset;
-    // TODO: As in visitElse, we likely need to stash the Try start. Here we
-    //       also need to account for multiple catches.
+    if (wasTry) {
+      func->expressionLocations[tryy].start =
+        scope.startPos - codeSectionOffset;
+    }
   }
 
   CHECK_ERR(pushScope(ScopeCtx::makeCatch(std::move(scope), tryy)));
@@ -984,6 +1154,10 @@ Result<> IRBuilder::visitCatchAll() {
   if (binaryPos && func) {
     auto& delimiterLocs = func->delimiterLocations[tryy];
     delimiterLocs[delimiterLocs.size()] = lastBinaryPos - codeSectionOffset;
+    if (wasTry) {
+      func->expressionLocations[tryy].start =
+        scope.startPos - codeSectionOffset;
+    }
   }
 
   return pushScope(ScopeCtx::makeCatchAll(std::move(scope), tryy));
@@ -1025,7 +1199,7 @@ Result<> IRBuilder::visitEnd() {
     return Err{"unexpected end"};
   }
   if (auto* func = scope.getFunction()) {
-    if (auto* loc = std::get_if<Function::DebugLocation>(&debugLoc)) {
+    if (auto* loc = std::get_if<Function::DebugLocations>(&debugLoc)) {
       func->epilogLocation = *loc;
     }
   }
@@ -1035,7 +1209,32 @@ Result<> IRBuilder::visitEnd() {
 
   bool isTry = scope.getTry() || scope.getCatch() || scope.getCatchAll();
   auto& label = isTry ? scope.branchLabel : scope.label;
+  // Whichever expression ends up carrying the scope's label, it is
+  // `scope.label` that it carries: the branch label of a try is always one we
+  // generated. Remember it if it was given to us, so that we write it out.
+  if (scope.labelExplicit) {
+    noteExplicitLabel(scope.label);
+  }
   auto blockType = scope.getResultType();
+
+  // When we wrap an expression then push the wrapper, we would end up with the
+  // binary start location attached to the original expression and the end
+  // location attached to the wrapper. Move the binary start location to the
+  // wrapper to avoid splitting the span information.
+  auto moveBinaryPosToWrapper = [&](Expression* original, Expression* wrapper) {
+    if (!func) {
+      return;
+    }
+    if (auto it = func->expressionLocations.find(original);
+        it != func->expressionLocations.end()) {
+      auto span = it->second;
+      assert(span.end == 0);
+      func->expressionLocations.erase(it);
+      [[maybe_unused]] auto [_, inserted] =
+        func->expressionLocations.insert({wrapper, span});
+      assert(inserted);
+    }
+  };
 
   // If the scope expression cannot be directly labeled, we may need to wrap it
   // in a block.
@@ -1043,18 +1242,20 @@ Result<> IRBuilder::visitEnd() {
     if (!label) {
       return curr;
     }
-    curr = fixExtraOutput(scope, label, curr);
-    // We can re-use unnamed blocks instead of wrapping them.
-    if (auto* block = curr->dynCast<Block>(); block && !block->name) {
+    auto* fixed = fixExtraOutput(scope, label, curr);
+    // We can reuse unnamed blocks instead of wrapping them.
+    if (auto* block = fixed->dynCast<Block>(); block && !block->name) {
       block->name = label;
       block->type = blockType;
+      moveBinaryPosToWrapper(curr, block);
       return block;
     }
     auto* block = builder.makeBlock();
     block->name = label;
-    block->list.push_back(curr);
+    block->list.push_back(fixed);
     block->finalize(blockType,
                     scope.labelUsed ? Block::HasBreak : Block::NoBreak);
+    moveBinaryPosToWrapper(curr, block);
     return block;
   };
 
@@ -1071,7 +1272,7 @@ Result<> IRBuilder::visitEnd() {
       EHUtils::handleBlockNestedPops(
         func, wasm, EHUtils::FeaturePolicy::RunIfNoEH);
     }
-    this->func = nullptr;
+    setFunction(nullptr);
     blockHint = 0;
     labelHint = 0;
   } else if (auto* block = scope.getBlock()) {
@@ -1088,8 +1289,8 @@ Result<> IRBuilder::visitEnd() {
     if (scope.inputType != Type::none && scope.labelUsed) {
       // Branches to this loop carry values, but Binaryen IR does not support
       // that. Fix this by trampolining the branches through new code that sets
-      // the branch value to the appropriate scratch local.
-      fixLoopWithInput(loop, scope.inputType, scope.inputLocal);
+      // the branch value to the appropriate scratch locals.
+      fixLoopWithInput(loop, scope.inputType, scope.inputLocals);
     }
     loop->finalize(loop->type);
     push(loop);
@@ -1098,8 +1299,19 @@ Result<> IRBuilder::visitEnd() {
     if (scope.inputType != Type::none) {
       // Normally an if without an else must have type none, but if there is an
       // input parameter, the empty else arm must propagate its value.
-      // Synthesize an else arm that loads the value from the scratch local.
-      iff->ifFalse = builder.makeLocalGet(scope.inputLocal, scope.inputType);
+      // Synthesize an else arm that loads the value from the scratch locals.
+      if (scope.inputType.isSingle()) {
+        iff->ifFalse =
+          builder.makeLocalGet(scope.inputLocals[0], scope.inputType);
+      } else {
+        std::vector<Expression*> gets;
+        gets.reserve(scope.inputLocals.size());
+        for (size_t i = 0; i < scope.inputLocals.size(); ++i) {
+          gets.push_back(
+            builder.makeLocalGet(scope.inputLocals[i], scope.inputType[i]));
+        }
+        iff->ifFalse = builder.makeTupleMake(gets);
+      }
     } else {
       iff->ifFalse = nullptr;
     }
@@ -1114,7 +1326,7 @@ Result<> IRBuilder::visitEnd() {
     tryy->name = scope.label;
     tryy->finalize(tryy->type);
     push(maybeWrapForLabel(tryy));
-  } else if (Try* tryy;
+  } else if (Try * tryy;
              (tryy = scope.getCatch()) || (tryy = scope.getCatchAll())) {
     auto index = scope.getIndex();
     setCatchBody(tryy, *expr, index);
@@ -1244,17 +1456,18 @@ IRBuilder::fixExtraOutput(ScopeCtx& scope, Name label, Expression* curr) {
   return curr;
 }
 
-// Branches to this loop need to be trampolined through code that sets the value
-// carried by the branch to the appropriate scratch local before branching to
-// the loop. Transform this:
+// Branches to this loop need to be trampolined through code that sets the
+// values carried by the branch to the appropriate scratch locals before
+// branching to the loop. Transform this:
 //
 //   (loop $l (param t1) (result t2) ...)
 //
-// to this:
+// to this (or, when t1 is a tuple, using a tuple scratch local to extract each
+// element into its corresponding input scratch local):
 //
 //  (loop $l0 (result t2)
 //    (block $l1 (result t2)
-//      (local.set $scratch ;; set the branch values to the scratch local
+//      (local.set $scratch ;; set the branch value to the scratch local
 //        (block $l (result t1)
 //          (br $l1 ;; exit the loop with the fallthrough value, if any.
 //            ...   ;; contains branches to $l
@@ -1264,7 +1477,9 @@ IRBuilder::fixExtraOutput(ScopeCtx& scope, Name label, Expression* curr) {
 //      (br $l0) ;; continue the loop
 //    )
 //  )
-void IRBuilder::fixLoopWithInput(Loop* loop, Type inputType, Index scratch) {
+void IRBuilder::fixLoopWithInput(Loop* loop,
+                                 Type inputType,
+                                 const std::vector<Index>& scratch) {
   auto l = loop->name;
   auto l0 = makeFresh(l, 0);
   auto l1 = makeFresh(l, 1);
@@ -1275,10 +1490,22 @@ void IRBuilder::fixLoopWithInput(Loop* loop, Type inputType, Index scratch) {
           loop->body, l, builder.makeBreak(l1), inputType)
       : builder.makeBlock(l, {builder.makeBreak(l1, loop->body)}, inputType);
 
-  Block* outer = builder.makeBlock(
-    l1,
-    {builder.makeLocalSet(scratch, inner), builder.makeBreak(l0)},
-    loop->type);
+  std::vector<Expression*> list;
+  if (inputType.isSingle()) {
+    list.push_back(builder.makeLocalSet(scratch[0], inner));
+  } else {
+    auto tupleScratch = addScratchLocal(inputType);
+    assertOk(tupleScratch);
+    list.push_back(builder.makeLocalSet(*tupleScratch, inner));
+    for (Index i = 0; i < scratch.size(); ++i) {
+      list.push_back(builder.makeLocalSet(
+        scratch[i],
+        builder.makeTupleExtract(builder.makeLocalGet(*tupleScratch, inputType),
+                                 i)));
+    }
+  }
+  list.push_back(builder.makeBreak(l0));
+  Block* outer = builder.makeBlock(l1, list, loop->type);
 
   loop->body = outer;
   loop->name = l0;
@@ -1327,8 +1554,12 @@ Result<Name> IRBuilder::getLabelName(Index label, bool forDelegate) {
     useTryBranchLabel ? (*scope)->branchLabel : (*scope)->label;
 
   if (!scopeLabel) {
-    // The scope does not already have a name, so we need to create one.
-    if ((*scope)->getBlock()) {
+    // The scope does not already have a name, so we need to create one. Use the
+    // name from the name section, if we have one.
+    if (auto hint = (*scope)->nameHint) {
+      scopeLabel = makeFresh(hint);
+      (*scope)->labelExplicit = true;
+    } else if ((*scope)->getBlock()) {
       scopeLabel = makeFresh("block", blockHint++);
     } else {
       scopeLabel = makeFresh("label", labelHint++);
@@ -1340,6 +1571,12 @@ Result<Name> IRBuilder::getLabelName(Index label, bool forDelegate) {
   return scopeLabel;
 }
 
+void IRBuilder::setScopeNameHint(Name name) {
+  if (!scopeStack.empty()) {
+    scopeStack.back().nameHint = name;
+  }
+}
+
 Result<> IRBuilder::makeNop() {
   push(builder.makeNop());
   return Ok{};
@@ -1349,7 +1586,7 @@ Result<> IRBuilder::makeBlock(Name label, Signature sig) {
   auto* block = wasm.allocator.alloc<Block>();
   block->name = label;
   block->type = sig.results;
-  return visitBlockStart(block, sig.params);
+  return markLabelExplicit(label, visitBlockStart(block, sig.params));
 }
 
 Result<> IRBuilder::makeIf(Name label,
@@ -1358,14 +1595,14 @@ Result<> IRBuilder::makeIf(Name label,
   auto* iff = wasm.allocator.alloc<If>();
   iff->type = sig.results;
   applyAnnotations(iff, annotations);
-  return visitIfStart(iff, label, sig.params);
+  return markLabelExplicit(label, visitIfStart(iff, label, sig.params));
 }
 
 Result<> IRBuilder::makeLoop(Name label, Signature sig) {
   auto* loop = wasm.allocator.alloc<Loop>();
   loop->name = label;
   loop->type = sig.results;
-  return visitLoopStart(loop, sig.params);
+  return markLabelExplicit(label, visitLoopStart(loop, sig.params));
 }
 
 Result<> IRBuilder::makeBreak(Index label,
@@ -1447,11 +1684,26 @@ Result<> IRBuilder::makeCallIndirect(Name table,
   return Ok{};
 }
 
+Result<> IRBuilder::makeScratchLocalGet(Index local) {
+  assert(func && local >= numDeclaredLocals && local < func->getNumLocals());
+  push(builder.makeLocalGet(local, func->getLocalType(local)));
+  return Ok{};
+}
+
+Result<> IRBuilder::makeScratchLocalSet(Index local) {
+  assert(func && local >= numDeclaredLocals && local < func->getNumLocals());
+  LocalSet curr;
+  curr.index = local;
+  CHECK_ERR(visitLocalSet(&curr));
+  push(builder.makeLocalSet(local, curr.value));
+  return Ok{};
+}
+
 Result<> IRBuilder::makeLocalGet(Index local) {
   if (!func) {
     return Err{"local.get is only valid in a function context"};
   }
-  if (local >= func->getNumLocals()) {
+  if (local >= numDeclaredLocals) {
     return Err{"invalid local.get index"};
   }
   push(builder.makeLocalGet(local, func->getLocalType(local)));
@@ -1462,7 +1714,7 @@ Result<> IRBuilder::makeLocalSet(Index local) {
   if (!func) {
     return Err{"local.set is only valid in a function context"};
   }
-  if (local >= func->getNumLocals()) {
+  if (local >= numDeclaredLocals) {
     return Err{"invalid local.set index"};
   }
   LocalSet curr;
@@ -1476,7 +1728,7 @@ Result<> IRBuilder::makeLocalTee(Index local) {
   if (!func) {
     return Err{"local.tee is only valid in a function context"};
   }
-  if (local >= func->getNumLocals()) {
+  if (local >= numDeclaredLocals) {
     return Err{"invalid local.tee index"};
   }
   LocalSet curr;
@@ -1523,8 +1775,13 @@ Result<> IRBuilder::makeStore(
   return Ok{};
 }
 
-Result<> IRBuilder::makeAtomicLoad(
-  unsigned bytes, Address offset, Type type, Name mem, MemoryOrder order) {
+Result<> IRBuilder::makeAtomicLoad(unsigned bytes,
+                                   Address offset,
+                                   Address align,
+                                   Type type,
+                                   Name mem,
+                                   MemoryOrder order) {
+  CHECK_ERR(requireNaturalAtomicAlign(align, bytes));
   Load curr;
   curr.memory = mem;
   CHECK_ERR(visitLoad(&curr));
@@ -1532,8 +1789,13 @@ Result<> IRBuilder::makeAtomicLoad(
   return Ok{};
 }
 
-Result<> IRBuilder::makeAtomicStore(
-  unsigned bytes, Address offset, Type type, Name mem, MemoryOrder order) {
+Result<> IRBuilder::makeAtomicStore(unsigned bytes,
+                                    Address offset,
+                                    Address align,
+                                    Type type,
+                                    Name mem,
+                                    MemoryOrder order) {
+  CHECK_ERR(requireNaturalAtomicAlign(align, bytes));
   Store curr;
   curr.memory = mem;
   curr.valueType = type;
@@ -1546,9 +1808,11 @@ Result<> IRBuilder::makeAtomicStore(
 Result<> IRBuilder::makeAtomicRMW(AtomicRMWOp op,
                                   unsigned bytes,
                                   Address offset,
+                                  Address align,
                                   Type type,
                                   Name mem,
                                   MemoryOrder order) {
+  CHECK_ERR(requireNaturalAtomicAlign(align, bytes));
   AtomicRMW curr;
   curr.memory = mem;
   curr.type = type;
@@ -1558,8 +1822,13 @@ Result<> IRBuilder::makeAtomicRMW(AtomicRMWOp op,
   return Ok{};
 }
 
-Result<> IRBuilder::makeAtomicCmpxchg(
-  unsigned bytes, Address offset, Type type, Name mem, MemoryOrder order) {
+Result<> IRBuilder::makeAtomicCmpxchg(unsigned bytes,
+                                      Address offset,
+                                      Address align,
+                                      Type type,
+                                      Name mem,
+                                      MemoryOrder order) {
+  CHECK_ERR(requireNaturalAtomicAlign(align, bytes));
   AtomicCmpxchg curr;
   curr.memory = mem;
   CHECK_ERR(ChildPopper{*this}.visitAtomicCmpxchg(&curr, type));
@@ -1574,7 +1843,9 @@ Result<> IRBuilder::makeAtomicCmpxchg(
   return Ok{};
 }
 
-Result<> IRBuilder::makeAtomicWait(Type type, Address offset, Name mem) {
+Result<>
+IRBuilder::makeAtomicWait(Type type, Address offset, Address align, Name mem) {
+  CHECK_ERR(requireNaturalAtomicAlign(align, type == Type::i32 ? 4 : 8));
   AtomicWait curr;
   curr.memory = mem;
   curr.expectedType = type;
@@ -1584,7 +1855,8 @@ Result<> IRBuilder::makeAtomicWait(Type type, Address offset, Name mem) {
   return Ok{};
 }
 
-Result<> IRBuilder::makeAtomicNotify(Address offset, Name mem) {
+Result<> IRBuilder::makeAtomicNotify(Address offset, Address align, Name mem) {
+  CHECK_ERR(requireNaturalAtomicAlign(align, 4));
   AtomicNotify curr;
   curr.memory = mem;
   CHECK_ERR(visitAtomicNotify(&curr));
@@ -1592,8 +1864,8 @@ Result<> IRBuilder::makeAtomicNotify(Address offset, Name mem) {
   return Ok{};
 }
 
-Result<> IRBuilder::makeAtomicFence() {
-  push(builder.makeAtomicFence());
+Result<> IRBuilder::makeAtomicFence(MemoryOrder order) {
+  push(builder.makeAtomicFence(order));
   return Ok{};
 }
 
@@ -1714,6 +1986,23 @@ Result<> IRBuilder::makeBinary(BinaryOp op) {
   return Ok{};
 }
 
+Result<> IRBuilder::makeWideIntAddSub(WideIntAddSubOp op) {
+  WideIntAddSub curr;
+  curr.op = op;
+  CHECK_ERR(visitWideIntAddSub(&curr));
+  push(builder.makeWideIntAddSub(
+    op, curr.leftLow, curr.leftHigh, curr.rightLow, curr.rightHigh));
+  return Ok{};
+}
+
+Result<> IRBuilder::makeWideIntMul(WideIntMulOp op) {
+  WideIntMul curr;
+  curr.op = op;
+  CHECK_ERR(visitWideIntMul(&curr));
+  push(builder.makeWideIntMul(op, curr.left, curr.right));
+  return Ok{};
+}
+
 Result<> IRBuilder::makeSelect(std::optional<Type> type) {
   Select curr;
   CHECK_ERR(visitSelect(&curr));
@@ -1764,16 +2053,36 @@ Result<> IRBuilder::makePop(Type type) {
   // We don't actually want to create a new Pop expression here because we
   // already create them automatically when starting a legacy catch block that
   // needs one. Just verify that the Pop we are being asked to make is the same
-  // type as the Pop we have already made.
-  auto& scope = getScope();
-  if (!scope.getCatch() || scope.exprStack.size() != 1 ||
-      !scope.exprStack[0]->is<Pop>()) {
+  // type as the Pop we have already made, and move it into the current scope if
+  // we have entered unnamed blocks since the catch began. (Note that the block
+  // may receive a name later, if we encounter a break to it, if we process
+  // that after the pop. In that case, the fixups that run later will have work
+  // to do.)
+  ScopeCtx* catchScope = nullptr;
+  for (int i = int(scopeStack.size()) - 1; i >= 0; --i) {
+    auto& scope = scopeStack[i];
+    if (scope.getCatch()) {
+      catchScope = &scope;
+      break;
+    }
+    auto* block = scope.getBlock();
+    if (!block || block->name || !scope.exprStack.empty()) {
+      break;
+    }
+  }
+  if (!catchScope || catchScope->exprStack.size() != 1 ||
+      !catchScope->exprStack[0]->is<Pop>()) {
     return Err{
       "pop instructions may only appear at the beginning of catch blocks"};
   }
-  auto expectedType = scope.exprStack[0]->type;
+  auto* pop = catchScope->exprStack[0];
+  auto expectedType = pop->type;
   if (!Type::isSubType(expectedType, type)) {
     return Err{std::string("Expected pop of type ") + expectedType.toString()};
+  }
+  if (catchScope != &getScope()) {
+    catchScope->exprStack.pop_back();
+    pushSynthetic(pop);
   }
   return Ok{};
 }
@@ -1866,7 +2175,7 @@ Result<> IRBuilder::makeElemDrop(Name segment) {
 Result<> IRBuilder::makeTry(Name label, Signature sig) {
   auto* tryy = wasm.allocator.alloc<Try>();
   tryy->type = sig.results;
-  return visitTryStart(tryy, label, sig.params);
+  return markLabelExplicit(label, visitTryStart(tryy, label, sig.params));
 }
 
 Result<> IRBuilder::makeTryTable(Name label,
@@ -1884,7 +2193,8 @@ Result<> IRBuilder::makeTryTable(Name label,
     CHECK_ERR(name);
     trytable->catchDests.push_back(*name);
   }
-  return visitTryTableStart(trytable, label, sig.params);
+  return markLabelExplicit(label,
+                           visitTryTableStart(trytable, label, sig.params));
 }
 
 Result<> IRBuilder::makeThrow(Name tag) {
@@ -2029,13 +2339,16 @@ Result<> IRBuilder::makeRefGetDesc(HeapType type) {
 
 Result<> IRBuilder::makeBrOn(Index label,
                              BrOnOp op,
-                             Type in,
-                             Type out,
+                             std::optional<Type> in,
+                             std::optional<Type> out,
                              const CodeAnnotation& annotations) {
+  bool isCast = op != BrOnNull && op != BrOnNonNull;
+  bool isDescCast = op == BrOnCastDescEq || op == BrOnCastDescEqFail;
+  assert(bool(in) == bool(out) && bool(in) == isCast);
   std::optional<HeapType> descriptor;
-  if (op == BrOnCastDescEq || op == BrOnCastDescEqFail) {
-    assert(out.isRef());
-    descriptor = out.getHeapType().getDescriptorType();
+  if (isDescCast) {
+    assert(out && out->isRef());
+    descriptor = out->getHeapType().getDescriptorType();
     if (!descriptor) {
       return Err{"cast target must have descriptor"};
     }
@@ -2043,12 +2356,21 @@ Result<> IRBuilder::makeBrOn(Index label,
 
   BrOn curr;
   curr.op = op;
-  curr.castType = out;
+  curr.castType = isCast ? *out : Type::none;
   curr.desc = nullptr;
-  if (op != BrOnNull && op != BrOnNonNull && !out.isCastable()) {
+  if (isCast && !out->isCastable()) {
     return Err{"br_on cannot cast to invalid type"};
   }
-  CHECK_ERR(visitBrOn(&curr));
+  CHECK_ERR(ChildPopper{*this}.visitBrOn(&curr, in, out));
+
+  // Validate things that would cause errors later.
+  if (curr.ref->type != Type::unreachable && !curr.ref->type.isRef()) {
+    return Err{"br_on* ref must be a ref"};
+  }
+  if (curr.desc && curr.desc->type != Type::unreachable &&
+      !curr.desc->type.isRef()) {
+    return Err{"br_on_cast_desc* must be a ref"};
+  }
 
   // Validate type immediates before we forget them.
   switch (op) {
@@ -2057,14 +2379,14 @@ Result<> IRBuilder::makeBrOn(Index label,
       break;
     case BrOnCastDescEq:
     case BrOnCastDescEqFail: {
-      CHECK_ERR(validateTypeAnnotation(out.with(*descriptor).with(Nullable),
+      CHECK_ERR(validateTypeAnnotation(out->with(*descriptor).with(Nullable),
                                        curr.desc));
     }
       [[fallthrough]];
     case BrOnCast:
     case BrOnCastFail:
-      assert(in.isRef());
-      CHECK_ERR(validateTypeAnnotation(in, curr.ref));
+      assert(in->isRef());
+      CHECK_ERR(validateTypeAnnotation(*in, curr.ref));
   }
 
   // Extra values need to be sent in a scratch local.
@@ -2101,7 +2423,7 @@ Result<> IRBuilder::makeBrOn(Index label,
     case BrOnCastFail:
     case BrOnCastDescEq:
     case BrOnCastDescEqFail:
-      testType = in;
+      testType = *in;
       break;
   }
 
@@ -2114,7 +2436,7 @@ Result<> IRBuilder::makeBrOn(Index label,
     auto name = getLabelName(label);
     CHECK_ERR(name);
 
-    auto* br = builder.makeBrOn(op, *name, curr.ref, out, curr.desc);
+    auto* br = builder.makeBrOn(op, *name, curr.ref, curr.castType, curr.desc);
     applyAnnotations(br, annotations);
     push(br);
     return Ok{};
@@ -2125,20 +2447,21 @@ Result<> IRBuilder::makeBrOn(Index label,
 
   // Put the value under test back on the stack and stash it.
   getScope().exprStack.push_back(curr.ref);
-  CHECK_ERR(makeLocalSet(*testLocal));
+  CHECK_ERR(makeScratchLocalSet(*testLocal));
 
   // Now we can stash the extra values.
   auto info = getExtraOutputLocalAndLabel(label, extraArity);
   CHECK_ERR(info);
   auto [extraLocal, extraLabel] = *info;
-  CHECK_ERR(makeLocalSet(extraLocal));
+  CHECK_ERR(makeScratchLocalSet(extraLocal));
 
   // Restore the test value.
-  CHECK_ERR(makeLocalGet(*testLocal));
+  CHECK_ERR(makeScratchLocalGet(*testLocal));
 
   // Perform the branch.
   CHECK_ERR(visitBrOn(&curr));
-  auto* br = builder.makeBrOn(op, extraLabel, curr.ref, out, curr.desc);
+  auto* br =
+    builder.makeBrOn(op, extraLabel, curr.ref, curr.castType, curr.desc);
   applyAnnotations(br, annotations);
   push(br);
 
@@ -2147,7 +2470,7 @@ Result<> IRBuilder::makeBrOn(Index label,
   // to be under the result value. br_on_non_null does not have a result
   // value, so it is simpler.
   if (op == BrOnNonNull) {
-    CHECK_ERR(makeLocalGet(extraLocal));
+    CHECK_ERR(makeScratchLocalGet(extraLocal));
     return Ok{};
   }
 
@@ -2160,18 +2483,18 @@ Result<> IRBuilder::makeBrOn(Index label,
       WASM_UNREACHABLE("unexpected op");
     case BrOnCast:
     case BrOnCastDescEq:
-      if (out.isNullable()) {
-        resultType = Type(in.getHeapType(), NonNullable);
+      if (out->isNullableRef()) {
+        resultType = Type(in->getHeapType(), NonNullable);
       } else {
-        resultType = in;
+        resultType = *in;
       }
       break;
     case BrOnCastFail:
     case BrOnCastDescEqFail:
-      if (in.isNonNullable()) {
-        resultType = Type(out.getHeapType(), NonNullable);
+      if (in->isNonNullableRef()) {
+        resultType = Type(out->getHeapType(), NonNullable);
       } else {
-        resultType = out;
+        resultType = *out;
       }
       break;
   }
@@ -2179,9 +2502,9 @@ Result<> IRBuilder::makeBrOn(Index label,
   auto resultLocal = addScratchLocal(resultType);
   CHECK_ERR(resultLocal);
 
-  CHECK_ERR(makeLocalSet(*resultLocal));
-  CHECK_ERR(makeLocalGet(extraLocal));
-  CHECK_ERR(makeLocalGet(*resultLocal));
+  CHECK_ERR(makeScratchLocalSet(*resultLocal));
+  CHECK_ERR(makeScratchLocalGet(extraLocal));
+  CHECK_ERR(makeScratchLocalGet(*resultLocal));
   return Ok{};
 }
 
@@ -2284,36 +2607,32 @@ Result<> IRBuilder::makeStructWait(HeapType type, Index index) {
     return Err{"struct.wait field index out of bounds"};
   }
 
-  if (type.getStruct().fields.at(index).packedType !=
-      Field::PackedType::WaitQueue) {
-    return Err{"struct.wait field index must contain a `waitqueue`"};
-  }
-
   StructWait curr(wasm.allocator);
+  curr.index = index;
   CHECK_ERR(ChildPopper{*this}.visitStructWait(&curr, type));
   CHECK_ERR(validateTypeAnnotation(type, curr.ref));
-  push(builder.makeStructWait(index, curr.ref, curr.expected, curr.timeout));
+  push(builder.makeStructWait(
+    index, curr.ref, curr.waitqueue, curr.expected, curr.timeout));
   return Ok{};
 }
 
-Result<> IRBuilder::makeStructNotify(HeapType type, Index index) {
-  if (!type.isStruct()) {
-    return Err{"expected struct type annotation on struct.notify"};
-  }
-  // This is likely checked in the caller by the `fieldidx` parser.
-  if (index >= type.getStruct().fields.size()) {
-    return Err{"struct.notify field index out of bounds"};
-  }
+Result<> IRBuilder::makeWaitqueueNew() {
+  WaitqueueNew curr(wasm.allocator);
+  push(builder.makeWaitqueueNew());
+  return Ok{};
+}
 
-  if (type.getStruct().fields.at(index).packedType !=
-      Field::PackedType::WaitQueue) {
-    return Err{"struct.notify field index must contain a `waitqueue`"};
-  }
+Result<> IRBuilder::makeWaitqueueNotify() {
+  WaitqueueNotify curr(wasm.allocator);
+  CHECK_ERR(ChildPopper{*this}.visitWaitqueueNotify(&curr));
+  push(builder.makeWaitqueueNotify(curr.waitqueue, curr.count));
+  return Ok{};
+}
 
-  StructNotify curr(wasm.allocator);
-  CHECK_ERR(ChildPopper{*this}.visitStructNotify(&curr, type));
-  CHECK_ERR(validateTypeAnnotation(type, curr.ref));
-  push(builder.makeStructNotify(index, curr.ref, curr.count));
+Result<> IRBuilder::makePublish() {
+  Publish curr(wasm.allocator);
+  CHECK_ERR(ChildPopper{*this}.visitPublish(&curr));
+  push(builder.makePublish(curr.ref));
   return Ok{};
 }
 
@@ -2388,8 +2707,11 @@ Result<> IRBuilder::makeArraySet(HeapType type, MemoryOrder order) {
   return Ok{};
 }
 
-Result<>
-IRBuilder::makeArrayStore(HeapType arrayType, unsigned bytes, Type type) {
+Result<> IRBuilder::makeArrayStore(HeapType arrayType,
+                                   unsigned bytes,
+                                   Address offset,
+                                   Address align,
+                                   Type type) {
   if (!arrayType.isArray()) {
     return Err{"expected array type annotation on array store"};
   }
@@ -2398,13 +2720,16 @@ IRBuilder::makeArrayStore(HeapType arrayType, unsigned bytes, Type type) {
   CHECK_ERR(ChildPopper{*this}.visitArrayStore(&curr, arrayType, type));
 
   CHECK_ERR(validateTypeAnnotation(arrayType, curr.ref));
-  push(builder.makeArrayStore(bytes, curr.ref, curr.index, curr.value));
+  push(builder.makeArrayStore(
+    bytes, offset, align, curr.ref, curr.index, curr.value));
   return Ok{};
 }
 
 Result<> IRBuilder::makeArrayLoad(HeapType arrayType,
                                   unsigned bytes,
                                   bool signed_,
+                                  Address offset,
+                                  Address align,
                                   Type type) {
   if (!arrayType.isArray()) {
     return Err{"expected array type annotation on array load"};
@@ -2414,7 +2739,8 @@ Result<> IRBuilder::makeArrayLoad(HeapType arrayType,
   CHECK_ERR(ChildPopper{*this}.visitArrayLoad(&curr, arrayType));
 
   CHECK_ERR(validateTypeAnnotation(arrayType, curr.ref));
-  push(builder.makeArrayLoad(bytes, signed_, curr.ref, curr.index, type));
+  push(builder.makeArrayLoad(
+    bytes, signed_, offset, align, curr.ref, curr.index, type));
   return Ok{};
 }
 
@@ -2750,10 +3076,15 @@ Result<> IRBuilder::makeStackSwitch(HeapType ct, Name tag) {
   }
   StackSwitch curr(wasm.allocator);
   curr.tag = tag;
-  auto nparams = ct.getContinuation().type.getSignature().params.size();
+  auto params = ct.getContinuation().type.getSignature().params;
+  auto nparams = params.size();
   if (nparams < 1) {
     return Err{"arity mismatch: the continuation argument must have, at least, "
                "unary arity"};
+  }
+  if (!params[nparams - 1].isContinuation()) {
+    return Err{"expected continuation type for last parameter of switch "
+               "continuation"};
   }
 
   // The continuation argument of the continuation is synthetic,
@@ -2763,7 +3094,7 @@ Result<> IRBuilder::makeStackSwitch(HeapType ct, Name tag) {
   CHECK_ERR(ChildPopper{*this}.visitStackSwitch(&curr, ct));
   CHECK_ERR(validateTypeAnnotation(ct, curr.cont));
 
-  push(builder.makeStackSwitch(tag, std::move(curr.operands), curr.cont));
+  push(builder.makeStackSwitch(tag, std::move(curr.operands), curr.cont, ct));
   return Ok{};
 }
 
@@ -2793,6 +3124,16 @@ void IRBuilder::applyAnnotations(Expression* expr,
   if (annotation.idempotent) {
     assert(func);
     func->codeAnnotations[expr].idempotent = true;
+  }
+
+  if (annotation.toolchainInline) {
+    assert(func);
+    func->codeAnnotations[expr].toolchainInline = annotation.toolchainInline;
+  }
+
+  if (annotation.noReturn) {
+    assert(func);
+    func->codeAnnotations[expr].noReturn = true;
   }
 }
 

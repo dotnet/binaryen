@@ -17,8 +17,6 @@
 #ifndef wasm_analysis_transfer_function_h
 #define wasm_analysis_transfer_function_h
 
-#if __cplusplus >= 202002L
-
 #include <concepts>
 #include <iterator>
 #include <ranges>
@@ -35,7 +33,7 @@ concept BasicBlockInputRange =
   std::is_same<std::ranges::range_value_t<T>, const BasicBlock*>::value;
 
 template<typename TxFn, typename L>
-concept TransferFunctionImpl = requires(
+concept TransferFunction = requires(
   TxFn& txfn, const CFG& cfg, const BasicBlock& bb, typename L::Element& elem) {
   // Apply the transfer function to update a lattice element with information
   // from a basic block. Return an object that can be iterated over to get the
@@ -43,14 +41,6 @@ concept TransferFunctionImpl = requires(
   { txfn.transfer(bb, elem) } noexcept -> BasicBlockInputRange;
 };
 
-#define TransferFunction TransferFunctionImpl<L>
-
 } // namespace wasm::analysis
-
-#else // __cplusplus >= 202002L
-
-#define TransferFunction typename
-
-#endif // __cplusplus >= 202002L
 
 #endif // wasm_analysis_transfer_function_h

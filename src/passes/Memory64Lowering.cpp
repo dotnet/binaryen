@@ -192,7 +192,7 @@ struct Memory64Lowering : public WalkerPass<PostWalker<Memory64Lowering>> {
     auto& module = *getModule();
 
     // passive segments don't have any offset to adjust
-    if (segment->isPassive || !module.getMemory(segment->memory)->is64()) {
+    if (segment->isPassive() || !module.getMemory(segment->memory)->is64()) {
       return;
     }
 
@@ -290,6 +290,14 @@ struct Memory64Lowering : public WalkerPass<PostWalker<Memory64Lowering>> {
     wrapTableAddress64(curr->dest, curr->table);
   }
 
+  void visitTableGet(TableGet* curr) {
+    wrapTableAddress64(curr->index, curr->table);
+  }
+
+  void visitTableSet(TableSet* curr) {
+    wrapTableAddress64(curr->index, curr->table);
+  }
+
   void visitElemDrop(ElemDrop* curr) {}
 
   void visitCallIndirect(CallIndirect* curr) {
@@ -300,7 +308,7 @@ struct Memory64Lowering : public WalkerPass<PostWalker<Memory64Lowering>> {
     auto& module = *getModule();
 
     // Passive segments don't have any offset to update.
-    if (segment->table.isNull() || !module.getTable(segment->table)->is64()) {
+    if (segment->isPassive() || !module.getTable(segment->table)->is64()) {
       return;
     }
 

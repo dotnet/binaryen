@@ -43,8 +43,8 @@ public:
       readsMutableArray(false), writesArray(false),
       readsSharedMutableArray(false), writesSharedArray(false), trap(false),
       implicitTrap(false), throws_(false), danglingPop(false),
-      mayNotReturn(false), hasReturnCallThrow(false), module(module),
-      features(module.features) {}
+      mayNotReturn(false), hasReturnCallThrow(false), suspends(false),
+      module(module), features(module.features) {}
 
   EffectAnalyzer(const PassOptions& passOptions,
                  const Module& module,
@@ -137,6 +137,8 @@ public:
   // more here.)
   bool hasReturnCallThrow : 1;
 
+  bool suspends : 1;
+
   const Module& module;
   FeatureSet features;
 
@@ -227,15 +229,17 @@ public:
     return calls || readsSharedMutableArray || writesSharedArray;
   }
   bool throws() const { return throws_ || !delegateTargets.empty(); }
+
   // Check whether this may transfer control flow to somewhere outside of this
-  // expression (aside from just flowing out normally). That includes a break
-  // or a throw (if the throw is not known to be caught inside this expression;
+  // expression (aside from just flowing out normally). That includes a break,
+  // a throw (if the throw is not known to be caught inside this expression;
   // note that if the throw is not caught in this expression then it might be
   // caught in this function but outside of this expression, or it might not be
   // caught in the function at all, which would mean control flow cannot be
-  // transferred inside the function, but this expression does not know that).
+  // transferred inside the function, but this expression does not know that),
+  // or a suspension.
   bool transfersControlFlow() const {
-    return branchesOut || throws() || hasExternalBreakTargets();
+    return branchesOut || suspends || throws() || hasExternalBreakTargets();
   }
 
   // Changes something in globally-stored state.
@@ -303,10 +307,8 @@ public:
   // (e.g., if we write, we must remain ordered before someone that reads).
   //
   // This assumes the things whose effects we are comparing will both execute,
-  // at least if neither of them transfers control flow away. That is, we assume
-  // that there is no transfer of control flow *between* them: we are comparing
-  // things appear after each other, perhaps with some other code in the middle,
-  // but that code does not transfer control flow. It is not valid to call this
+  // at least if neither of them transfers control flow away. We assume there is
+  // no transfer of control flow *between* them. It is not valid to call this
   // method in other situations, like this:
   //
   //   A
@@ -326,12 +328,15 @@ public:
   //                               ;; control flow transfer
   //   B
   //
-  // That the things being compared both execute only matters in the case of
-  // traps-never-happen: in that mode we can move traps but only if doing so
-  // would not make them start to appear when they did not. In the second
-  // example we can't reorder A and B if B traps, but in the first example we
-  // can reorder them even if B traps (even if A has a global effect like a
-  // global.set, since we assume B does not trap in traps-never-happen).
+  // (Note that if they appear in inside a loop, A and B may overlap or even be
+  // the same expression; this is fine because A still executes before B, even
+  // if also executes during and after B across different loop iterations.) That
+  // A and B both execute only matters in the case of traps-never-happen: in
+  // that mode we can move traps but only if doing so would not make them start
+  // to appear when they did not previously. In the example with the br_if we
+  // can't reorder A and B if B traps, but in the valid examples we can reorder
+  // them even if B traps (even if A has a global effect like a global.set,
+  // since we assume B does not trap in traps-never-happen).
   bool orderedBefore(const EffectAnalyzer& other) const {
     // Cannot reorder control flow and side effects.
     if ((transfersControlFlow() && other.hasSideEffects()) ||
@@ -360,6 +365,12 @@ public:
     }
     // Cannot reorder anything before dangling pops.
     if (danglingPop) {
+      return true;
+    }
+    // Relaxed (or stronger) loads cannot be reordered after relaxed (or
+    // stronger) stores.
+    if (readOrder >= MemoryOrder::Relaxed &&
+        other.writeOrder >= MemoryOrder::Relaxed) {
       return true;
     }
     // Shared location accesses cannot be reordered after (but may be able to be
@@ -432,6 +443,12 @@ public:
         return true;
       }
     }
+    // Cannot reorder code that may not return with traps or global state
+    // changes.
+    if ((mayNotReturn && (other.trap || other.writesGlobalState())) ||
+        (other.mayNotReturn && (trap || writesGlobalState()))) {
+      return true;
+    }
     return false;
   }
 
@@ -472,6 +489,7 @@ public:
     danglingPop = danglingPop || other.danglingPop;
     mayNotReturn = mayNotReturn || other.mayNotReturn;
     hasReturnCallThrow = hasReturnCallThrow || other.hasReturnCallThrow;
+    suspends = suspends || other.suspends;
     readOrder = std::max(readOrder, other.readOrder);
     writeOrder = std::max(writeOrder, other.writeOrder);
 
@@ -670,25 +688,32 @@ private:
       }
     }
 
+    // Handle effects due to a null type arriving in a place where a null input
+    // causes trapping. That is, handle the case of the type proving that the
+    // input is null.
+    // Returns true iff there is no need to consider further effects.
+    bool trapOnNull(Type type) {
+      if (type == Type::unreachable) {
+        return true;
+      }
+      assert(type.isRef());
+      if (type.isBottomRef()) {
+        parent.trap = true;
+        return true;
+      }
+      if (type.isNullableRef()) {
+        parent.implicitTrap = true;
+      }
+
+      return false;
+    }
+
     // Handle effects due to an explicit null check of the operands in `exprs`.
     // Returns true iff there is no need to consider further effects.
     bool trapOnNull(std::initializer_list<Expression*> exprs) {
       for (auto* expr : exprs) {
-        if (expr && expr->type == Type::unreachable) {
+        if (expr && trapOnNull(expr->type)) {
           return true;
-        }
-      }
-      for (auto* expr : exprs) {
-        assert(!expr || expr->type.isRef());
-        if (expr && expr->type.isNull()) {
-          parent.trap = true;
-          return true;
-        }
-      }
-      for (auto* expr : exprs) {
-        if (expr && expr->type.isNullable()) {
-          parent.implicitTrap = true;
-          break;
         }
       }
       return false;
@@ -716,71 +741,57 @@ private:
     }
 
     void visitCall(Call* curr) {
-      // call.without.effects has no effects.
       if (Intrinsics(parent.module).isCallWithoutEffects(curr)) {
-        return;
-      }
-
-      // Get the target's effects, if they exist. Note that we must handle the
-      // case of the function not yet existing (we may be executed in the middle
-      // of a pass, which may have built up calls but not the targets of those
-      // calls; in such a case, we do not find the targets and therefore assume
-      // we know nothing about the effects, which is safe).
-      const EffectAnalyzer* targetEffects = nullptr;
-      if (auto* target = parent.module.getFunctionOrNull(curr->target)) {
-        targetEffects = target->effects.get();
-      }
-
-      if (curr->isReturn) {
-        parent.branchesOut = true;
-        // When EH is enabled, any call can throw.
-        if (parent.features.hasExceptionHandling() &&
-            (!targetEffects || targetEffects->throws())) {
-          parent.hasReturnCallThrow = true;
-        }
-      }
-
-      if (targetEffects) {
-        // We have effect information for this call target, and can just use
-        // that. The one change we may want to make is to remove throws_, if the
-        // target function throws and we know that will be caught anyhow, the
-        // same as the code below for the general path. We can always filter out
-        // throws for return calls because they are already more precisely
-        // captured by `branchesOut`, which models the return, and
-        // `hasReturnCallThrow`, which models the throw that will happen after
-        // the return.
-        if (targetEffects->throws_ && (parent.tryDepth > 0 || curr->isReturn)) {
-          auto filteredEffects = *targetEffects;
-          filteredEffects.throws_ = false;
-          parent.mergeIn(filteredEffects);
-        } else {
-          // Just merge in all the effects.
-          parent.mergeIn(*targetEffects);
+        // The only effect this can have is to branch (which is an effect of the
+        // return, not the call).
+        if (curr->isReturn) {
+          parent.branchesOut = true;
         }
         return;
       }
 
-      parent.calls = true;
-      // When EH is enabled, any call can throw. Skip this for return calls
-      // because the throw is already more precisely captured by the combination
-      // of `hasReturnCallThrow` and `branchesOut`.
-      if (parent.features.hasExceptionHandling() && parent.tryDepth == 0 &&
-          !curr->isReturn) {
-        parent.throws_ = true;
+      const EffectAnalyzer* callTargetEffects = nullptr;
+      if (auto* target = parent.module.getFunctionOrNull(curr->target);
+          target && target->effects) {
+        callTargetEffects = target->effects.get();
       }
+      addCallEffects(curr, callTargetEffects);
     }
     void visitCallIndirect(CallIndirect* curr) {
-      parent.calls = true;
-      if (curr->isReturn) {
-        parent.branchesOut = true;
-        if (parent.features.hasExceptionHandling()) {
-          parent.hasReturnCallThrow = true;
-        }
+      auto* table = parent.module.getTable(curr->table);
+      if (trapOnNull(table->type)) {
+        return;
       }
-      if (parent.features.hasExceptionHandling() &&
-          (parent.tryDepth == 0 && !curr->isReturn)) {
-        parent.throws_ = true;
+
+      if (!Type::isSubType(Type(curr->heapType, Nullability::NonNullable),
+                           table->type)) {
+        parent.trap = true;
+        return;
       }
+
+      // Due to index out of bounds. Type-related traps are handled above and
+      // may set either implicitTrap or trap (or neither).
+      parent.implicitTrap = true;
+
+      const EffectAnalyzer* callTargetEffects = nullptr;
+      if (auto it = parent.module.indirectCallEffects.find(curr->heapType);
+          it != parent.module.indirectCallEffects.end()) {
+        callTargetEffects = it->second.get();
+      }
+      addCallEffects(curr, callTargetEffects);
+    }
+    void visitCallRef(CallRef* curr) {
+      if (trapOnNull(curr->target)) {
+        return;
+      }
+
+      const EffectAnalyzer* callTargetEffects = nullptr;
+      if (auto it = parent.module.indirectCallEffects.find(
+            curr->target->type.getHeapType());
+          it != parent.module.indirectCallEffects.end()) {
+        callTargetEffects = it->second.get();
+      }
+      addCallEffects(curr, callTargetEffects);
     }
     void visitLocalGet(LocalGet* curr) {
       parent.localsRead.insert(curr->index);
@@ -828,6 +839,8 @@ private:
       parent.readOrder = parent.writeOrder = MemoryOrder::SeqCst;
       // Traps on unaligned accesses.
       parent.implicitTrap = true;
+      // If the timeout is negative and no-one wakes us.
+      parent.mayNotReturn = true;
     }
     void visitAtomicNotify(AtomicNotify* curr) {
       // Notifies on unshared memories just return 0 or trap on unaligned
@@ -945,6 +958,8 @@ private:
         }
       }
     }
+    void visitWideIntAddSub(WideIntAddSub* curr) {}
+    void visitWideIntMul(WideIntMul* curr) {}
     void visitSelect(Select* curr) {}
     void visitDrop(Drop* curr) {}
     void visitReturn(Return* curr) { parent.branchesOut = true; }
@@ -1036,22 +1051,6 @@ private:
     void visitTupleExtract(TupleExtract* curr) {}
     void visitRefI31(RefI31* curr) {}
     void visitI31Get(I31Get* curr) { trapOnNull(curr->i31); }
-    void visitCallRef(CallRef* curr) {
-      if (trapOnNull(curr->target)) {
-        return;
-      }
-      if (curr->isReturn) {
-        parent.branchesOut = true;
-        if (parent.features.hasExceptionHandling()) {
-          parent.hasReturnCallThrow = true;
-        }
-      }
-      parent.calls = true;
-      if (parent.features.hasExceptionHandling() &&
-          (parent.tryDepth == 0 && !curr->isReturn)) {
-        parent.throws_ = true;
-      }
-    }
     void visitRefTest(RefTest* curr) {}
 
     void visitRefCast(RefCast* curr) {
@@ -1063,10 +1062,8 @@ private:
     }
     void visitRefGetDesc(RefGetDesc* curr) { trapOnNull(curr->ref); }
     void visitBrOn(BrOn* curr) {
-      if (trapOnNull(curr->desc)) {
-        return;
-      }
       parent.breakTargets.insert(curr->name);
+      trapOnNull(curr->desc);
     }
     void visitStructNew(StructNew* curr) { trapOnNull(curr->desc); }
     void visitStructGet(StructGet* curr) {
@@ -1093,11 +1090,12 @@ private:
     void visitStructRMW(StructRMW* curr) { visitStructRMWExpr(curr); }
     void visitStructCmpxchg(StructCmpxchg* curr) { visitStructRMWExpr(curr); }
     void visitStructWait(StructWait* curr) {
-      if (trapOnNull(curr->ref)) {
+      if (trapOnNull({curr->ref, curr->waitqueue})) {
         return;
       }
+
       // StructWait doesn't strictly write a struct, but it does modify the
-      // waiters list associated with the waitqueue field, which we can think
+      // waiters list associated with the waitqueue, which we can think
       // of as a write.
       parent.readsSharedMutableStruct = true;
       parent.writesSharedStruct = true;
@@ -1106,20 +1104,38 @@ private:
       // If the timeout is negative and no-one wakes us.
       parent.mayNotReturn = true;
     }
-    void visitStructNotify(StructNotify* curr) {
-      if (trapOnNull(curr->ref)) {
+    void visitWaitqueueNew(WaitqueueNew* curr) {}
+    void visitWaitqueueNotify(WaitqueueNotify* curr) {
+      if (trapOnNull(curr->waitqueue)) {
         return;
       }
-      // Non-shared notifies just return 0.
-      if (curr->ref->type.getHeapType().isShared()) {
-        return;
-      }
-      // AtomicNotify doesn't strictly write the struct, but it does
-      // modify the waiters list associated with the waitqueue field, which we
+      // WaitqueueNotify doesn't strictly write anything, but it does
+      // modify the waiters list associated with the waitqueue, which we
       // can think of as a write.
       parent.readsSharedMutableStruct = true;
       parent.writesSharedStruct = true;
       parent.readOrder = parent.writeOrder = MemoryOrder::SeqCst;
+    }
+    void visitPublish(Publish* curr) {
+      // Publish is a no-op on anything besides shared structs and arrays.
+      if (!curr->ref->type.isRef()) {
+        return;
+      }
+      auto heapType = curr->ref->type.getHeapType();
+      if (!heapType.isShared()) {
+        return;
+      }
+      if (!heapType.isStruct() && !heapType.isMaybeShared(HeapType::struct_) &&
+          !heapType.isArray() && !heapType.isMaybeShared(HeapType::array) &&
+          !heapType.isMaybeShared(HeapType::eq) &&
+          !heapType.isMaybeShared(HeapType::any)) {
+        return;
+      }
+      // TODO: Modeling `publish` as an arbitrary call is overly conservative.
+      // We need to prevent writes to the published object from being moved
+      // after the publish and we need to prevent writes of the published object
+      // to anywhere else from being moved before the publish.
+      parent.calls = true;
     }
     void visitArrayNew(ArrayNew* curr) {}
     void visitArrayNewData(ArrayNewData* curr) {
@@ -1159,7 +1175,7 @@ private:
     }
 
     void visitArrayStore(ArrayStore* curr) {
-      if (curr->ref->type.isNull()) {
+      if (curr->ref->type.isBottomRef()) {
         parent.trap = true;
         return;
       }
@@ -1288,8 +1304,9 @@ private:
       parent.calls = true;
     }
     void visitSuspend(Suspend* curr) {
-      // Similar to resume/call: Suspending means that we execute arbitrary
-      // other code before we may resume here.
+      // Suspending transfers control to an enclosing handler and executes
+      // arbitrary other code before we may resume here.
+      parent.suspends = true;
       parent.calls = true;
       if (parent.features.hasExceptionHandling() && parent.tryDepth == 0) {
         parent.throws_ = true;
@@ -1333,10 +1350,80 @@ private:
         parent.throws_ = true;
       }
     }
+
+  private:
+    // Populate a call's effects using effects computed from GlobalEffects. Note
+    // that calls may have other effects that aren't captured by the function
+    // body of the target (e.g. a call_ref may trap on null refs).
+    template<typename CallType>
+    void addCallEffectsFromGlobalEffects(const CallType* curr,
+                                         const EffectAnalyzer& funcEffects) {
+      if (curr->isReturn) {
+        if (funcEffects.throws()) {
+          parent.hasReturnCallThrow = true;
+        }
+      }
+
+      if (funcEffects.throws_ && (parent.tryDepth > 0 || curr->isReturn)) {
+        // We can ignore a throw here, as the parent catches it.
+        //
+        // Also, we can filter out throws for return calls because they are
+        // already more precisely captured by `branchesOut`, which models the
+        // return, and `hasReturnCallThrow`, which models the throw that will
+        // happen after the return.
+        auto filteredEffects = funcEffects;
+        filteredEffects.throws_ = false;
+        parent.mergeIn(filteredEffects);
+      } else {
+        parent.mergeIn(funcEffects);
+      }
+    }
+
+    // Common effects logic for the 3 types of call: `call`, `call_indirect`,
+    // and `call_ref`.
+    template<typename CallType>
+    void addCallEffects(const CallType* curr,
+                        const EffectAnalyzer* callTargetEffects) {
+      if (curr->isReturn) {
+        parent.branchesOut = true;
+      }
+
+      if (callTargetEffects) {
+        addCallEffectsFromGlobalEffects(curr, *callTargetEffects);
+        return;
+      }
+
+      parent.calls = true;
+      // If EH is enabled and we don't have global effects information,
+      // assume that the call target may throw.
+      if (parent.features.hasExceptionHandling()) {
+        if (curr->isReturn) {
+          parent.hasReturnCallThrow = true;
+        }
+        if (parent.tryDepth == 0 && !curr->isReturn) {
+          parent.throws_ = true;
+        }
+      }
+      // If stack switching is enabled and we don't have global effects
+      // information, assume that the call target may suspend.
+      if (parent.features.hasStackSwitching()) {
+        parent.suspends = true;
+      }
+    }
   };
 
 public:
   // Helpers
+
+  // See comment on orderedBefore() for the assumptions on the inputs here.
+  static bool orderedBefore(const PassOptions& passOptions,
+                            Module& module,
+                            Expression* a,
+                            Expression* b) {
+    EffectAnalyzer aEffects(passOptions, module, a);
+    EffectAnalyzer bEffects(passOptions, module, b);
+    return aEffects.orderedBefore(bEffects);
+  }
 
   // See comment on orderedBefore() for the assumptions on the inputs here.
   // TODO: Update users so we can check just one direction here.
@@ -1369,7 +1456,8 @@ public:
     Throws = 1 << 12,
     DanglingPop = 1 << 13,
     TrapsNeverHappen = 1 << 14,
-    Any = (1 << 15) - 1
+    Suspends = 1 << 15,
+    Any = (1 << 16) - 1
   };
   uint32_t getSideEffects() const {
     uint32_t effects = 0;
@@ -1421,12 +1509,15 @@ public:
     if (danglingPop) {
       effects |= SideEffects::DanglingPop;
     }
+    if (suspends) {
+      effects |= SideEffects::Suspends;
+    }
     return effects;
   }
 
-  // Ignores all forms of control flow transfers: breaks, returns, and
-  // exceptions. (Note that traps are not considered relevant here - a trap does
-  // not just transfer control flow, but can be seen as halting the entire
+  // Ignores all forms of control flow transfers: breaks, returns, exceptions,
+  // and suspensions. (Note that traps are not considered relevant here - a trap
+  // does not just transfer control flow, but can be seen as halting the entire
   // program.)
   //
   // This function matches transfersControlFlow(), that is, after calling this
@@ -1436,6 +1527,7 @@ public:
     breakTargets.clear();
     throws_ = false;
     delegateTargets.clear();
+    suspends = false;
     assert(!transfersControlFlow());
   }
 
@@ -1465,10 +1557,8 @@ public:
   }
 };
 
-} // namespace wasm
+std::ostream& operator<<(std::ostream& o, const EffectAnalyzer& effects);
 
-namespace std {
-std::ostream& operator<<(std::ostream& o, wasm::EffectAnalyzer& effects);
-} // namespace std
+} // namespace wasm
 
 #endif // wasm_ir_effects_h
