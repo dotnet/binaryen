@@ -137,10 +137,8 @@ public:
   }
 };
 
-#if __cplusplus >= 202002L
 static_assert(FullLattice<Tuple<>>);
 static_assert(FullLattice<Tuple<Bool>>);
-#endif
 
 } // namespace wasm::analysis
 

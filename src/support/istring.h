@@ -20,6 +20,7 @@
 #ifndef wasm_support_istring_h
 #define wasm_support_istring_h
 
+#include <compare>
 #include <set>
 #include <string_view>
 #include <unordered_set>
@@ -31,23 +32,51 @@
 
 namespace wasm {
 
-struct IString {
+struct BYN_WARN_UNUSED IString {
 private:
-  static std::string_view interned(std::string_view s, bool reuse = true);
+  static const char* interned(std::string_view s);
 
 public:
-  const std::string_view str;
+  // Strings are stored in Pascal style: a size followed by the characters. We
+  // keep the internal pointer pointing to the data, so that data() is a no-op;
+  // computing the size, which is more rare, requires looking back and doing a
+  // load.
+  //
+  // The size is limited to 4 bytes, so the maximum string we support is 4GB.
+  //
+  // The alternative approach of using a string_view here, i.e., keeping the
+  // pointer and size in the IString, uses more more memory. That is, this
+  // optimization saves a lot of space, because while it adds 4 bytes to each
+  // interned string itself, we tend to have many views on each.
+  //
+  // We provide a View here, which is a simple interface. Users that need more
+  // convert to a std::string_view with .view() or a cast.
+  struct View {
+    const char* internal = nullptr;
+    const char* data() const { return internal; }
+    size_t size() const {
+      return internal ? *(const uint32_t*)(internal - 4) : 0;
+    }
+    char operator[](size_t x) const { return internal[x]; }
+    std::string_view view() const {
+      if (!internal) {
+        // No size to read.
+        return {};
+      }
+      return {internal, size()};
+    }
+  };
+  const View str;
+
+  std::string_view view() const { return str.view(); }
 
   IString() = default;
 
-  // TODO: This is a wildly unsafe default inherited from the previous
-  // implementation. Change it?
-  IString(std::string_view str, bool reuse = true)
-    : str(interned(str, reuse)) {}
+  IString(View v) : str(v) {}
 
-  // But other C strings generally do need to be copied.
-  IString(const char* str) : str(interned(str, false)) {}
-  IString(const std::string& str) : str(interned(str, false)) {}
+  IString(std::string_view s) : str{interned(s)} {}
+  IString(const char* str) : str{interned(str)} {}
+  IString(const std::string& str) : str{interned(str)} {}
 
   IString(const IString& other) = default;
 
@@ -57,17 +86,18 @@ public:
 
   bool operator==(const IString& other) const {
     // Fast! No need to compare contents due to interning
-    return str.data() == other.str.data();
+    return str.internal == other.str.internal;
   }
-  bool operator!=(const IString& other) const { return !(*this == other); }
-  bool operator<(const IString& other) const { return str < other.str; }
-  bool operator<=(const IString& other) const { return str <= other.str; }
-  bool operator>(const IString& other) const { return str > other.str; }
-  bool operator>=(const IString& other) const { return str >= other.str; }
+  std::strong_ordering operator<=>(const IString& other) const {
+    if (str.internal == other.str.internal) {
+      return std::strong_ordering::equal;
+    }
+    return view() <=> other.view();
+  }
 
   char operator[](int x) const { return str[x]; }
 
-  explicit operator bool() const { return str.data() != nullptr; }
+  explicit operator bool() const { return str.internal != nullptr; }
 
   // TODO: deprecate?
   bool is() const { return bool(*this); }
@@ -75,13 +105,12 @@ public:
 
   std::string toString() const { return {str.data(), str.size()}; }
 
-  bool equals(std::string_view other) const { return str == other; }
+  bool equals(std::string_view other) const { return str.view() == other; }
 
   bool startsWith(std::string_view prefix) const {
-    // TODO: Use C++20 `starts_with`.
-    return str.substr(0, prefix.size()) == prefix;
+    return view().starts_with(prefix);
   }
-  bool startsWith(IString str) const { return startsWith(str.str); }
+  bool startsWith(IString other) const { return startsWith(other.view()); }
 
   // Disambiguate for string literals.
   template<int N> bool startsWith(const char (&str)[N]) const {
@@ -89,13 +118,9 @@ public:
   }
 
   bool endsWith(std::string_view suffix) const {
-    // TODO: Use C++20 `ends_with`.
-    if (suffix.size() > str.size()) {
-      return false;
-    }
-    return str.substr(str.size() - suffix.size()) == suffix;
+    return view().ends_with(suffix);
   }
-  bool endsWith(IString str) const { return endsWith(str.str); }
+  bool endsWith(IString other) const { return endsWith(other.view()); }
 
   // Disambiguate for string literals.
   template<int N> bool endsWith(const char (&str)[N]) const {
@@ -103,7 +128,7 @@ public:
   }
 
   IString substr(size_t pos, size_t len = std::string_view::npos) const {
-    return IString(str.substr(pos, len));
+    return IString(view().substr(pos, len));
   }
 
   size_t size() const { return str.size(); }
@@ -120,7 +145,7 @@ template<> struct hash<wasm::IString> {
 };
 
 inline std::ostream& operator<<(std::ostream& os, const wasm::IString& str) {
-  return os << str.str;
+  return os << str.view();
 }
 
 } // namespace std

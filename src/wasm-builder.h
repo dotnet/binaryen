@@ -47,7 +47,7 @@ public:
                                                 Type type,
                                                 std::vector<Type>&& vars,
                                                 Expression* body = nullptr) {
-    assert(type.isSignature() && type.isNonNullable());
+    assert(type.isSignature() && type.isNonNullableRef());
     auto func = std::make_unique<Function>();
     func->name = name;
     func->type = type;
@@ -151,15 +151,13 @@ public:
 
   static std::unique_ptr<DataSegment>
   makeDataSegment(Name name = "",
-                  Name memory = "",
-                  bool isPassive = false,
+                  Name memory = Name(),
                   Expression* offset = nullptr,
                   const char* init = "",
                   Address size = 0) {
     auto seg = std::make_unique<DataSegment>();
     seg->name = name;
     seg->memory = memory;
-    seg->isPassive = isPassive;
     seg->offset = offset;
     seg->data.resize(size);
     std::copy_n(init, size, seg->data.begin());
@@ -430,7 +428,11 @@ public:
     notify->memory = memory;
     return notify;
   }
-  AtomicFence* makeAtomicFence() { return wasm.allocator.alloc<AtomicFence>(); }
+  AtomicFence* makeAtomicFence(MemoryOrder order) {
+    auto* ret = wasm.allocator.alloc<AtomicFence>();
+    ret->order = order;
+    return ret;
+  }
   Pause* makePause() { return wasm.allocator.alloc<Pause>(); }
   Store* makeStore(unsigned bytes,
                    Address offset,
@@ -654,6 +656,30 @@ public:
   }
   Binary* makeBinary(BinaryOp op, Expression* left, Expression* right) {
     auto* ret = wasm.allocator.alloc<Binary>();
+    ret->op = op;
+    ret->left = left;
+    ret->right = right;
+    ret->finalize();
+    return ret;
+  }
+  WideIntAddSub* makeWideIntAddSub(WideIntAddSubOp op,
+                                   Expression* leftLow,
+                                   Expression* leftHigh,
+                                   Expression* rightLow,
+                                   Expression* rightHigh) {
+    auto* ret = wasm.allocator.alloc<WideIntAddSub>();
+    ret->op = op;
+    ret->leftLow = leftLow;
+    ret->leftHigh = leftHigh;
+    ret->rightLow = rightLow;
+    ret->rightHigh = rightHigh;
+    ret->finalize();
+    return ret;
+  }
+
+  WideIntMul*
+  makeWideIntMul(WideIntMulOp op, Expression* left, Expression* right) {
+    auto* ret = wasm.allocator.alloc<WideIntMul>();
     ret->op = op;
     ret->left = left;
     ret->right = right;
@@ -1136,12 +1162,16 @@ public:
   }
   ArrayLoad* makeArrayLoad(unsigned bytes,
                            bool signed_,
+                           Address offset,
+                           Address align,
                            Expression* ref,
                            Expression* index,
                            Type type) {
     auto* ret = wasm.allocator.alloc<ArrayLoad>();
     ret->bytes = bytes;
     ret->signed_ = signed_;
+    ret->offset = offset;
+    ret->align = align ? align : Address(bytes);
     ret->ref = ref;
     ret->index = index;
     ret->type = type;
@@ -1150,11 +1180,15 @@ public:
   }
 
   ArrayStore* makeArrayStore(unsigned bytes,
+                             Address offset,
+                             Address align,
                              Expression* ref,
                              Expression* index,
                              Expression* value) {
     auto* ret = wasm.allocator.alloc<ArrayStore>();
     ret->bytes = bytes;
+    ret->offset = offset;
+    ret->align = align ? align : Address(bytes);
     ret->ref = ref;
     ret->index = index;
     ret->value = value;
@@ -1400,35 +1434,60 @@ public:
     ret->finalize();
     return ret;
   }
-  StackSwitch*
-  makeStackSwitch(Name tag, ExpressionList&& operands, Expression* cont) {
+  StackSwitch* makeStackSwitch(Name tag,
+                               ExpressionList&& operands,
+                               Expression* cont,
+                               HeapType contType) {
     auto* ret = wasm.allocator.alloc<StackSwitch>();
     ret->tag = tag;
     ret->operands = std::move(operands);
     ret->cont = cont;
+    // Compute the result type from the type immediate so
+    // `getMaximallyUninhabitable` called from `finalize` has a valid starting
+    // point in case `cont` is null.
+    auto params = contType.getContinuation().type.getSignature().params;
+    assert(params.size() > 0);
+    auto lastParam = params[params.size() - 1];
+    assert(lastParam.isContinuation());
+    ret->type =
+      lastParam.getHeapType().getContinuation().type.getSignature().params;
     ret->finalize();
     return ret;
   }
 
   StructWait* makeStructWait(Index index,
                              Expression* ref,
+                             Expression* waitqueue,
                              Expression* expected,
                              Expression* timeout) {
     auto* ret = wasm.allocator.alloc<StructWait>();
     ret->index = index;
     ret->ref = ref;
+    ret->waitqueue = waitqueue;
     ret->expected = expected;
     ret->timeout = timeout;
     ret->finalize();
     return ret;
   }
 
-  StructNotify*
-  makeStructNotify(Index index, Expression* ref, Expression* count) {
-    auto* ret = wasm.allocator.alloc<StructNotify>();
-    ret->index = index;
-    ret->ref = ref;
+  WaitqueueNew* makeWaitqueueNew() {
+    auto* ret = wasm.allocator.alloc<WaitqueueNew>();
+    ret->finalize();
+    return ret;
+  }
+
+  WaitqueueNotify* makeWaitqueueNotify(Expression* waitqueue,
+                                       Expression* count) {
+    auto* ret = wasm.allocator.alloc<WaitqueueNotify>();
+    ret->waitqueue = waitqueue;
     ret->count = count;
+    ret->finalize();
+    return ret;
+  }
+
+  Publish* makePublish(Expression* ref) {
+    auto* ret = wasm.allocator.alloc<Publish>();
+    ret->ref = ref;
     ret->finalize();
     return ret;
   }
@@ -1459,18 +1518,23 @@ public:
       return makeRefI31(makeConst(value.geti31()),
                         type.getHeapType().getShared());
     }
+    if (type.isRef() && type.getHeapType().isMaybeShared(HeapType::any)) {
+      // The only constant anyrefs are internalized strings.
+      auto externalized = value.externalize();
+      assert(externalized.isString());
+      return makeRefAs(AnyConvertExtern, makeConstantExpression(externalized));
+    }
     if (type.isString()) {
       // The string is already WTF-16, but we need to convert from `Literals` to
       // actual string.
       std::stringstream wtf16;
-      for (auto c : value.getGCData()->values) {
+      for (auto c : value.getGCData()->getLiterals()) {
         auto u = c.getInteger();
         assert(u < 0x10000);
         wtf16 << uint8_t(u & 0xFF);
         wtf16 << uint8_t(u >> 8);
       }
-      // TODO: Use wtf16.view() once we have C++20.
-      return makeStringConst(wtf16.str());
+      return makeStringConst(wtf16.view());
     }
     if (type.isRef() && type.getHeapType().isMaybeShared(HeapType::ext)) {
       return makeRefAs(ExternConvertAny,
@@ -1553,9 +1617,10 @@ public:
     return blockify(blockify(any, append), args...);
   }
 
-  // ensure a node is a block, if it isn't already, and optionally append to the
-  // block this variant sets a name for the block, so it will not reuse a block
-  // already named
+  // Ensure a node is a block, if it isn't already, and optionally append to the
+  // block. This variant sets a name for the block, so it will not reuse a block
+  // already named or one whose trailing element cannot supply the requested
+  // concrete type.
   Block* blockifyWithName(Expression* any,
                           Name name,
                           Expression* append = nullptr,
@@ -1564,7 +1629,15 @@ public:
     if (any) {
       block = any->dynCast<Block>();
     }
-    if (!block || block->name.is()) {
+    bool canReuse = block && !block->name.is();
+    if (canReuse && !append && type && type->isConcrete()) {
+      // A block with a concrete type must end in an expression of a compatible
+      // type (or unreachable). An unnamed unreachable block can end in a dead
+      // none-typed instruction, so wrap it instead of reusing it.
+      canReuse = !block->list.empty() &&
+                 Type::isSubType(block->list.back()->type, *type);
+    }
+    if (!canReuse) {
       block = makeBlock(name, any);
     } else {
       block->name = name;
@@ -1609,7 +1682,7 @@ public:
     if (curr->type.isTuple() && curr->type.isDefaultable()) {
       return maybeWrap(makeConstantExpression(Literal::makeZeros(curr->type)));
     }
-    if (curr->type.isNullable()) {
+    if (curr->type.isNullableRef()) {
       return maybeWrap(
         ExpressionManipulator::refNull(curr, curr->type.getHeapType()));
     }

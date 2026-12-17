@@ -127,9 +127,11 @@ public:
     nofunc = 13 << UsedBits,
     nocont = 14 << UsedBits,
     noexn = 15 << UsedBits,
+    waitqueue = 16 << UsedBits,
+    nowaitqueue = 17 << UsedBits,
   };
   static constexpr BasicHeapType _last_basic_type =
-    BasicHeapType(noexn | SharedMask);
+    BasicHeapType(nowaitqueue | SharedMask);
 
   // BasicHeapType can be implicitly upgraded to HeapType
   constexpr HeapType(BasicHeapType id) : id(id) {}
@@ -151,23 +153,17 @@ public:
   HeapTypeKind getKind() const;
 
   constexpr bool isBasic() const { return id <= _last_basic_type; }
-  bool isFunction() const {
-    return isMaybeShared(func) || getKind() == HeapTypeKind::Func;
-  }
-  bool isData() const {
-    auto kind = getKind();
-    return isMaybeShared(string) || kind == HeapTypeKind::Struct ||
-           kind == HeapTypeKind::Array;
-  }
-  bool isSignature() const { return getKind() == HeapTypeKind::Func; }
-  bool isContinuation() const { return getKind() == HeapTypeKind::Cont; }
-  bool isStruct() const { return getKind() == HeapTypeKind::Struct; }
-  bool isArray() const { return getKind() == HeapTypeKind::Array; }
+  bool isFunction() const;
+  bool isData() const;
+  bool isSignature() const;
+  bool isContinuation() const;
+  bool isStruct() const;
+  bool isArray() const;
   bool isExn() const { return isMaybeShared(HeapType::exn); }
   bool isString() const { return isMaybeShared(HeapType::string); }
   bool isBottom() const;
   bool isOpen() const;
-  bool isShared() const { return getShared() == Shared; }
+  bool isShared() const;
 
   Shareability getShared() const;
 
@@ -397,8 +393,8 @@ public:
   }
 
   bool isRef() const { return !isBasic() && !(id & TupleMask); }
-  bool isNullable() const { return isRef() && (id & NullMask); }
-  bool isNonNullable() const { return isRef() && !(id & NullMask); }
+  bool isNullableRef() const { return isRef() && (id & NullMask); }
+  bool isNonNullableRef() const { return isRef() && !(id & NullMask); }
   bool isExact() const {
     return isRef() && !getHeapType().isBasic() && (id & ExactMask);
   }
@@ -416,9 +412,7 @@ public:
   bool isFunction() const { return isRef() && getHeapType().isFunction(); }
   bool isSignature() const { return isRef() && getHeapType().isSignature(); }
   bool isData() const { return isRef() && getHeapType().isData(); }
-
-  // Whether this type is only inhabited by null values.
-  bool isNull() const { return isRef() && getHeapType().isBottom(); }
+  bool isBottomRef() const { return isRef() && getHeapType().isBottom(); }
   bool isStruct() const { return isRef() && getHeapType().isStruct(); }
   bool isArray() const { return isRef() && getHeapType().isArray(); }
   bool isExn() const { return isRef() && getHeapType().isExn(); }
@@ -431,7 +425,7 @@ public:
 
   // TODO: Allow this only for reference types.
   Nullability getNullability() const {
-    return isNullable() ? Nullable : NonNullable;
+    return isNullableRef() ? Nullable : NonNullable;
   }
   Exactness getExactness() const {
     assert(isRef());
@@ -634,11 +628,15 @@ constexpr HeapType struct_ = HeapType::struct_;
 constexpr HeapType array = HeapType::array;
 constexpr HeapType exn = HeapType::exn;
 constexpr HeapType string = HeapType::string;
+constexpr HeapType sharedWaitqueue =
+  HeapType(HeapType::waitqueue).getBasic(Shared);
 constexpr HeapType none = HeapType::none;
 constexpr HeapType noext = HeapType::noext;
 constexpr HeapType nofunc = HeapType::nofunc;
 constexpr HeapType nocont = HeapType::nocont;
 constexpr HeapType noexn = HeapType::noexn;
+constexpr HeapType sharedNowaitqueue =
+  HeapType(HeapType::nowaitqueue).getBasic(Shared);
 
 // Certain heap types are used by standard operations. Provide central accessors
 // for them to avoid having to build them everywhere they are used.
@@ -646,6 +644,14 @@ HeapType getMutI8Array();
 HeapType getMutI16Array();
 
 } // namespace HeapTypes
+
+namespace Types {
+
+// Certain Types are used by standard operations. Provide central accessors
+// for them to avoid having to build them everywhere they are used.
+Type getI64Pair();
+
+} // namespace Types
 
 // A recursion group consisting of one or more HeapTypes. HeapTypes with single
 // members are encoded without using any additional memory, which is why
@@ -701,7 +707,6 @@ struct Field {
     NotPacked,
     i8,
     i16,
-    WaitQueue,
   } packedType; // applicable iff type=i32
   Mutability mutable_;
 
@@ -801,14 +806,22 @@ struct TypeBuilder {
   // function.
   template<typename F> void copyHeapType(size_t i, HeapType type, F map) {
     assert(!type.isBasic());
+    // Supertypes, descriptor types, and described types cannot be basic heap
+    // types. Only set them if the mapping takes them to defined types.
     if (auto super = type.getDeclaredSuperType()) {
-      setSubType(i, map(*super));
+      if (auto mapped = map(*super); !mapped.isBasic()) {
+        setSubType(i, mapped);
+      }
     }
     if (auto desc = type.getDescriptorType()) {
-      setDescriptor(i, map(*desc));
+      if (auto mapped = map(*desc); !mapped.isBasic()) {
+        setDescriptor(i, mapped);
+      }
     }
     if (auto desc = type.getDescribedType()) {
-      setDescribed(i, map(*desc));
+      if (auto mapped = map(*desc); !mapped.isBasic()) {
+        setDescribed(i, mapped);
+      }
     }
     setOpen(i, type.isOpen());
     setShared(i, type.getShared());
@@ -818,8 +831,11 @@ struct TypeBuilder {
         return t;
       }
       assert(t.isRef());
-      return getTempRefType(
-        map(t.getHeapType()), t.getNullability(), t.getExactness());
+      auto mapped = map(t.getHeapType());
+      auto null = t.getNullability();
+      // References to basic heap types cannot be exact.
+      auto exact = mapped.isBasic() ? Inexact : t.getExactness();
+      return getTempRefType(mapped, null, exact);
     };
     auto copyType = [&](Type t) -> Type {
       if (t.isTuple()) {
@@ -892,6 +908,7 @@ struct TypeBuilder {
   void createRecGroup(size_t i, size_t length);
 
   void setOpen(size_t i, bool open = true);
+  bool isOpen(size_t i) const;
   void setShared(size_t i, Shareability share = Shared);
 
   enum class ErrorReasonKind {
@@ -907,16 +924,18 @@ struct TypeBuilder {
     InvalidFuncType,
     // A shared type with shared-everything disabled.
     InvalidSharedType,
-    // WaitQueue was used with shared-everything disabled.
-    InvalidWaitQueue,
     // A string type with strings disabled.
     InvalidStringType,
+    // A SIMD type with SIMD disabled.
+    InvalidSIMDType,
     // A non-shared field of a shared heap type.
     InvalidUnsharedField,
     // A describes clause on a non-struct type.
     NonStructDescribes,
     // The described type is an invalid forward reference.
     ForwardDescribesReference,
+    // The descriptor type is an invalid forward reference.
+    ForwardDescriptorReference,
     // The described type does not have this type as a descriptor.
     MismatchedDescribes,
     // A descriptor clause on a non-struct type.
@@ -929,6 +948,8 @@ struct TypeBuilder {
     InvalidUnsharedDescribes,
     // The custom descriptors feature is missing.
     RequiresCustomDescriptors,
+    // The descriptor and described types have mismatched finality.
+    MismatchedDescriptorFinality,
     // Two rec groups with different shapes would have the same shapes after
     // the binary writer generalizes refined types that use disabled features.
     RecGroupCollision,
@@ -1018,6 +1039,7 @@ struct TypeBuilder {
       builder.setOpen(index, open);
       return *this;
     }
+    bool isOpen() const { return builder.isOpen(index); }
     Entry& setShared(Shareability share = Shared) {
       builder.setShared(index, share);
       return *this;
@@ -1107,6 +1129,104 @@ std::ostream& operator<<(std::ostream&, const TypeBuilder::ErrorReason&);
 
 // Inline some nontrivial methods here for performance reasons.
 
+using RecGroupInfo = std::vector<HeapType>;
+
+struct HeapTypeInfo {
+  using type_t = HeapType;
+  // Used in assertions to ensure that temporary types don't leak into the
+  // global store.
+  bool isTemp = false;
+  bool isOpen = false;
+  Shareability share = Unshared;
+  // The supertype of this HeapType, if it exists.
+  HeapTypeInfo* supertype = nullptr;
+  // The descriptor of this HeapType, if it exists.
+  HeapTypeInfo* descriptor = nullptr;
+  // The HeapType described by this one, if it exists.
+  HeapTypeInfo* described = nullptr;
+  // The recursion group of this type or null if the recursion group is trivial
+  // (i.e. contains only this type).
+  RecGroupInfo* recGroup = nullptr;
+  size_t recGroupIndex = 0;
+  HeapTypeKind kind;
+  union {
+    Signature signature;
+    Continuation continuation;
+    Struct struct_;
+    Array array;
+  };
+
+  HeapTypeInfo(Signature sig) : kind(HeapTypeKind::Func), signature(sig) {}
+  HeapTypeInfo(Continuation continuation)
+    : kind(HeapTypeKind::Cont), continuation(continuation) {}
+  HeapTypeInfo(const Struct& struct_)
+    : kind(HeapTypeKind::Struct), struct_(struct_) {}
+  HeapTypeInfo(Struct&& struct_)
+    : kind(HeapTypeKind::Struct), struct_(std::move(struct_)) {}
+  HeapTypeInfo(Array array) : kind(HeapTypeKind::Array), array(array) {}
+  ~HeapTypeInfo();
+
+  constexpr bool isSignature() const { return kind == HeapTypeKind::Func; }
+  constexpr bool isContinuation() const { return kind == HeapTypeKind::Cont; }
+  constexpr bool isStruct() const { return kind == HeapTypeKind::Struct; }
+  constexpr bool isArray() const { return kind == HeapTypeKind::Array; }
+  constexpr bool isData() const { return isStruct() || isArray(); }
+};
+
+inline HeapTypeInfo* getHeapTypeInfo(HeapType ht) {
+  assert(!ht.isBasic());
+  return (HeapTypeInfo*)ht.getID();
+}
+
+inline HeapTypeKind HeapType::getKind() const {
+  if (isBasic()) {
+    return HeapTypeKind::Basic;
+  }
+  return getHeapTypeInfo(*this)->kind;
+}
+
+inline bool HeapType::isFunction() const {
+  return isMaybeShared(func) || getKind() == HeapTypeKind::Func;
+}
+
+inline bool HeapType::isData() const {
+  auto kind = getKind();
+  return isMaybeShared(string) || kind == HeapTypeKind::Struct ||
+         kind == HeapTypeKind::Array;
+}
+
+inline bool HeapType::isSignature() const {
+  return getKind() == HeapTypeKind::Func;
+}
+
+inline bool HeapType::isContinuation() const {
+  return getKind() == HeapTypeKind::Cont;
+}
+
+inline bool HeapType::isStruct() const {
+  return getKind() == HeapTypeKind::Struct;
+}
+
+inline bool HeapType::isArray() const {
+  return getKind() == HeapTypeKind::Array;
+}
+
+inline bool HeapType::isOpen() const {
+  if (isBasic()) {
+    return false;
+  }
+  return getHeapTypeInfo(*this)->isOpen;
+}
+
+inline bool HeapType::isShared() const { return getShared() == Shared; }
+
+inline Shareability HeapType::getShared() const {
+  if (isBasic()) {
+    return (getID() & SharedMask) != 0 ? Shared : Unshared;
+  }
+  return getHeapTypeInfo(*this)->share;
+}
+
 inline bool HeapType::isBottom() const {
   if (isBasic()) {
     switch (getBasic(Unshared)) {
@@ -1120,12 +1240,14 @@ inline bool HeapType::isBottom() const {
       case array:
       case exn:
       case string:
+      case waitqueue:
         return false;
       case none:
       case noext:
       case nofunc:
       case nocont:
       case noexn:
+      case nowaitqueue:
         return true;
     }
   }

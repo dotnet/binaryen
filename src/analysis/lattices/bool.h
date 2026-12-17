@@ -75,9 +75,7 @@ struct Bool {
   }
 };
 
-#if __cplusplus >= 202002L
 static_assert(Lattice<Bool>);
-#endif // __cplusplus >= 202002L
 
 } // namespace wasm::analysis
 

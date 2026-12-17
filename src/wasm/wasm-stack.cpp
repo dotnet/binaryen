@@ -17,6 +17,7 @@
 #include "wasm-stack.h"
 #include "ir/properties.h"
 #include "wasm-binary.h"
+#include "wasm-debug.h"
 
 namespace wasm {
 
@@ -24,21 +25,33 @@ static Name IMPOSSIBLE_CONTINUE("impossible-continue");
 
 void BinaryInstWriter::emitResultType(Type type) {
   if (type == Type::unreachable) {
-    parent.writeType(Type::none);
-  } else if (type.isTuple()) {
-    o << S32LEB(parent.getSignatureIndex(Signature(Type::none, type)));
+    type = Type::none;
+  }
+  if (currParams != Type::none || type.isTuple()) {
+    o << S32LEB(parent.getSignatureIndex(Signature(currParams, type)));
   } else {
     parent.writeType(type);
   }
 }
 
+void BinaryInstWriter::noteScopeStart(Name name) {
+  auto index = nextLabelIndex++;
+  if (name && func && parent.getDebugInfo() &&
+      func->explicitLabelNames.count(name)) {
+    labelNames.push_back({index, name});
+  }
+}
+
 void BinaryInstWriter::visitBlock(Block* curr) {
+  noteScopeStart(curr->name);
   breakStack.push_back(curr->name);
   o << static_cast<int8_t>(BinaryConsts::Block);
   emitResultType(curr->type);
 }
 
 void BinaryInstWriter::visitIf(If* curr) {
+  // An `if` never has a name in Binaryen IR, but it still takes a label index.
+  noteScopeStart();
   // the binary format requires this; we have a block if we need one
   // TODO: optimize this in Stack IR (if child is a block, we may break to this
   // instead)
@@ -187,6 +200,7 @@ void BinaryInstWriter::emitLoadOpcode(unsigned bytes, bool signed_, Type type) {
 }
 
 void BinaryInstWriter::visitLoop(Loop* curr) {
+  noteScopeStart(curr->name);
   breakStack.push_back(curr->name);
   o << static_cast<int8_t>(BinaryConsts::Loop);
   emitResultType(curr->type);
@@ -303,11 +317,6 @@ void BinaryInstWriter::visitCallIndirect(CallIndirect* curr) {
 }
 
 void BinaryInstWriter::visitLocalGet(LocalGet* curr) {
-  if (deferredGets.contains(curr)) {
-    // This local.get will be emitted as part of the instruction that consumes
-    // it.
-    return;
-  }
   if (auto it = extractedGets.find(curr); it != extractedGets.end()) {
     // We have a tuple of locals to get, but we will only end up using one of
     // them, so we can just emit that one.
@@ -329,8 +338,11 @@ void BinaryInstWriter::visitLocalSet(LocalSet* curr) {
     o << static_cast<int8_t>(BinaryConsts::LocalSet)
       << U32LEB(mappedLocals[std::make_pair(curr->index, i)]);
   }
-  if (!curr->isTee()) {
-    // This is not a tee, so just finish setting the values.
+  if (!curr->isTee() || curr->type == Type::unreachable) {
+    // This is not a tee or it is unreachable, so just finish setting the
+    // values. We emit unreachable sets as sets rather than tees to avoid
+    // pushing concrete types (which may not be correct for the next
+    // instruction) onto polymorphic stacks.
     o << static_cast<int8_t>(BinaryConsts::LocalSet)
       << U32LEB(mappedLocals[std::make_pair(curr->index, 0)]);
   } else if (auto it = extractedGets.find(curr); it != extractedGets.end()) {
@@ -629,8 +641,9 @@ void BinaryInstWriter::visitAtomicNotify(AtomicNotify* curr) {
 
 void BinaryInstWriter::visitAtomicFence(AtomicFence* curr) {
   o << static_cast<int8_t>(BinaryConsts::AtomicPrefix)
-    << static_cast<int8_t>(BinaryConsts::AtomicFence)
-    << static_cast<int8_t>(curr->order);
+    << static_cast<int8_t>(BinaryConsts::AtomicFence);
+
+  parent.writeMemoryOrder(curr->order);
 }
 
 void BinaryInstWriter::visitPause(Pause* curr) {
@@ -715,16 +728,16 @@ void BinaryInstWriter::visitSIMDTernary(SIMDTernary* curr) {
     case Bitselect:
       o << U32LEB(BinaryConsts::V128Bitselect);
       break;
-    case LaneselectI8x16:
+    case RelaxedLaneselectI8x16:
       o << U32LEB(BinaryConsts::I8x16Laneselect);
       break;
-    case LaneselectI16x8:
+    case RelaxedLaneselectI16x8:
       o << U32LEB(BinaryConsts::I16x8Laneselect);
       break;
-    case LaneselectI32x4:
+    case RelaxedLaneselectI32x4:
       o << U32LEB(BinaryConsts::I32x4Laneselect);
       break;
-    case LaneselectI64x2:
+    case RelaxedLaneselectI64x2:
       o << U32LEB(BinaryConsts::I64x2Laneselect);
       break;
     case MaddVecF16x8:
@@ -745,7 +758,7 @@ void BinaryInstWriter::visitSIMDTernary(SIMDTernary* curr) {
     case RelaxedNmaddVecF64x2:
       o << U32LEB(BinaryConsts::F64x2RelaxedNmadd);
       break;
-    case DotI8x16I7x16AddSToVecI32x4:
+    case RelaxedDotI8x16I7x16AddSToVecI32x4:
       o << U32LEB(BinaryConsts::I32x4DotI8x16I7x16AddS);
       break;
   }
@@ -1456,6 +1469,14 @@ void BinaryInstWriter::visitUnary(Unary* curr) {
     case ConvertUVecI16x8ToVecF16x8:
       o << static_cast<int8_t>(BinaryConsts::SIMDPrefix)
         << U32LEB(BinaryConsts::F16x8ConvertI16x8U);
+      break;
+    case DemoteZeroVecF32x4ToVecF16x8:
+      o << static_cast<int8_t>(BinaryConsts::SIMDPrefix)
+        << U32LEB(BinaryConsts::F16x8DemoteF32x4Zero);
+      break;
+    case DemoteZeroVecF64x2ToVecF16x8:
+      o << static_cast<int8_t>(BinaryConsts::SIMDPrefix)
+        << U32LEB(BinaryConsts::F16x8DemoteF64x2Zero);
       break;
     case PromoteLowVecF16x8ToVecF32x4:
       o << static_cast<int8_t>(BinaryConsts::SIMDPrefix)
@@ -2264,7 +2285,7 @@ void BinaryInstWriter::visitBinary(Binary* curr) {
       o << static_cast<int8_t>(BinaryConsts::SIMDPrefix)
         << U32LEB(BinaryConsts::I16x8RelaxedQ15MulrS);
       break;
-    case DotI8x16I7x16SToVecI16x8:
+    case RelaxedDotI8x16I7x16SToVecI16x8:
       o << static_cast<int8_t>(BinaryConsts::SIMDPrefix)
         << U32LEB(BinaryConsts::I16x8DotI8x16I7x16S);
       break;
@@ -2284,6 +2305,34 @@ void BinaryInstWriter::visitSelect(Select* curr) {
     }
   } else {
     o << static_cast<int8_t>(BinaryConsts::Select);
+  }
+}
+
+void BinaryInstWriter::visitWideIntAddSub(WideIntAddSub* curr) {
+  o << static_cast<int8_t>(BinaryConsts::MiscPrefix);
+  switch (curr->op) {
+    case AddInt128: {
+      o << U32LEB(BinaryConsts::I64Add128);
+      break;
+    }
+    case SubInt128: {
+      o << U32LEB(BinaryConsts::I64Sub128);
+      break;
+    }
+  }
+}
+
+void BinaryInstWriter::visitWideIntMul(WideIntMul* curr) {
+  o << static_cast<int8_t>(BinaryConsts::MiscPrefix);
+  switch (curr->op) {
+    case MulWideSInt64: {
+      o << U32LEB(BinaryConsts::I64MulWideS);
+      break;
+    }
+    case MulWideUInt64: {
+      o << U32LEB(BinaryConsts::I64MulWideU);
+      break;
+    }
   }
 }
 
@@ -2369,12 +2418,16 @@ void BinaryInstWriter::visitElemDrop(ElemDrop* curr) {
 }
 
 void BinaryInstWriter::visitTry(Try* curr) {
+  noteScopeStart(curr->name);
   breakStack.push_back(curr->name);
   o << static_cast<int8_t>(BinaryConsts::Try);
   emitResultType(curr->type);
 }
 
 void BinaryInstWriter::visitTryTable(TryTable* curr) {
+  // A `try_table` never has a name in Binaryen IR, but it still takes a label
+  // index.
+  noteScopeStart();
   o << static_cast<int8_t>(BinaryConsts::TryTable);
   emitResultType(curr->type);
   o << U32LEB(curr->catchTags.size());
@@ -2494,7 +2547,7 @@ void BinaryInstWriter::visitI31Get(I31Get* curr) {
 
 void BinaryInstWriter::visitCallRef(CallRef* curr) {
   assert(curr->target->type != Type::unreachable);
-  if (curr->target->type.isNull()) {
+  if (curr->target->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -2505,7 +2558,7 @@ void BinaryInstWriter::visitCallRef(CallRef* curr) {
 
 void BinaryInstWriter::visitRefTest(RefTest* curr) {
   o << static_cast<int8_t>(BinaryConsts::GCPrefix);
-  if (curr->castType.isNullable()) {
+  if (curr->castType.isNullableRef()) {
     o << U32LEB(BinaryConsts::RefTestNull);
   } else {
     o << U32LEB(BinaryConsts::RefTest);
@@ -2515,12 +2568,12 @@ void BinaryInstWriter::visitRefTest(RefTest* curr) {
 }
 
 void BinaryInstWriter::visitRefCast(RefCast* curr) {
-  if (curr->desc && curr->desc->type.isNull()) {
+  if (curr->desc && curr->desc->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
   o << static_cast<int8_t>(BinaryConsts::GCPrefix);
-  if (curr->type.isNullable()) {
+  if (curr->type.isNullableRef()) {
     if (curr->desc) {
       o << U32LEB(BinaryConsts::RefCastDescEqNull);
     } else {
@@ -2537,7 +2590,7 @@ void BinaryInstWriter::visitRefCast(RefCast* curr) {
 }
 
 void BinaryInstWriter::visitRefGetDesc(RefGetDesc* curr) {
-  if (curr->ref->type.isNull()) {
+  if (curr->ref->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -2548,7 +2601,7 @@ void BinaryInstWriter::visitRefGetDesc(RefGetDesc* curr) {
 
 void BinaryInstWriter::visitBrOn(BrOn* curr) {
   bool hasDesc = curr->op == BrOnCastDescEq || curr->op == BrOnCastDescEqFail;
-  if (hasDesc && curr->desc->type.isNull()) {
+  if (hasDesc && curr->desc->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -2580,8 +2633,8 @@ void BinaryInstWriter::visitBrOn(BrOn* curr) {
   }
   assert(curr->ref->type.isRef());
   assert(hasDesc || Type::isSubType(curr->castType, curr->ref->type));
-  uint8_t flags = (curr->ref->type.isNullable() ? 1 : 0) |
-                  (curr->castType.isNullable() ? 2 : 0);
+  uint8_t flags = (curr->ref->type.isNullableRef() ? 1 : 0) |
+                  (curr->castType.isNullableRef() ? 2 : 0);
   o << flags;
   o << U32LEB(getBreakIndex(curr->name));
   parent.writeHeapType(curr->ref->type.getHeapType(),
@@ -2610,7 +2663,7 @@ void BinaryInstWriter::visitStructNew(StructNew* curr) {
 }
 
 void BinaryInstWriter::visitStructGet(StructGet* curr) {
-  if (curr->ref->type.isNull()) {
+  if (curr->ref->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -2635,7 +2688,7 @@ void BinaryInstWriter::visitStructGet(StructGet* curr) {
 }
 
 void BinaryInstWriter::visitStructSet(StructSet* curr) {
-  if (curr->ref->type.isNull()) {
+  if (curr->ref->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -2652,7 +2705,7 @@ void BinaryInstWriter::visitStructSet(StructSet* curr) {
 }
 
 void BinaryInstWriter::visitStructRMW(StructRMW* curr) {
-  if (curr->ref->type.isNull()) {
+  if (curr->ref->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -2683,7 +2736,7 @@ void BinaryInstWriter::visitStructRMW(StructRMW* curr) {
 }
 
 void BinaryInstWriter::visitStructCmpxchg(StructCmpxchg* curr) {
-  if (curr->ref->type.isNull()) {
+  if (curr->ref->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -2695,7 +2748,7 @@ void BinaryInstWriter::visitStructCmpxchg(StructCmpxchg* curr) {
 }
 
 void BinaryInstWriter::visitStructWait(StructWait* curr) {
-  if (curr->ref->type.isNull()) {
+  if (curr->ref->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -2705,15 +2758,19 @@ void BinaryInstWriter::visitStructWait(StructWait* curr) {
   o << U32LEB(curr->index);
 }
 
-void BinaryInstWriter::visitStructNotify(StructNotify* curr) {
-  if (curr->ref->type.isNull()) {
-    emitUnreachable();
-    return;
-  }
+void BinaryInstWriter::visitWaitqueueNew(WaitqueueNew* curr) {
   o << static_cast<int8_t>(BinaryConsts::AtomicPrefix)
-    << U32LEB(BinaryConsts::StructNotify);
-  parent.writeIndexedHeapType(curr->ref->type.getHeapType());
-  o << U32LEB(curr->index);
+    << U32LEB(BinaryConsts::WaitqueueNew);
+}
+
+void BinaryInstWriter::visitWaitqueueNotify(WaitqueueNotify* curr) {
+  o << static_cast<int8_t>(BinaryConsts::AtomicPrefix)
+    << U32LEB(BinaryConsts::WaitqueueNotify);
+}
+
+void BinaryInstWriter::visitPublish(Publish* curr) {
+  o << static_cast<int8_t>(BinaryConsts::AtomicPrefix)
+    << U32LEB(BinaryConsts::Publish);
 }
 
 void BinaryInstWriter::visitArrayNew(ArrayNew* curr) {
@@ -2748,7 +2805,7 @@ void BinaryInstWriter::visitArrayNewFixed(ArrayNewFixed* curr) {
 }
 
 void BinaryInstWriter::visitArrayGet(ArrayGet* curr) {
-  if (curr->ref->type.isNull()) {
+  if (curr->ref->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -2772,7 +2829,7 @@ void BinaryInstWriter::visitArrayGet(ArrayGet* curr) {
 }
 
 void BinaryInstWriter::visitArraySet(ArraySet* curr) {
-  if (curr->ref->type.isNull()) {
+  if (curr->ref->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -2788,25 +2845,35 @@ void BinaryInstWriter::visitArraySet(ArraySet* curr) {
 }
 
 void BinaryInstWriter::visitArrayLoad(ArrayLoad* curr) {
-  if (curr->ref->type.isNull()) {
+  if (curr->type == Type::unreachable) {
+    return;
+  }
+  if (curr->ref->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
   emitLoadOpcode(curr->bytes, curr->signed_, curr->type);
-  uint32_t alignmentBits = BinaryConsts::HasBackingArrayMask;
+  uint32_t alignmentBits =
+    Bits::log2(curr->align) | BinaryConsts::HasBackingArrayMask;
   o << U32LEB(alignmentBits);
   parent.writeIndexedHeapType(curr->ref->type.getHeapType());
+  o << U32LEB(curr->offset);
 }
 
 void BinaryInstWriter::visitArrayStore(ArrayStore* curr) {
-  if (curr->ref->type.isNull()) {
+  if (curr->type == Type::unreachable) {
+    return;
+  }
+  if (curr->ref->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
   emitStoreOpcode(curr->bytes, curr->value->type);
-  uint32_t alignmentBits = BinaryConsts::HasBackingArrayMask;
+  uint32_t alignmentBits =
+    Bits::log2(curr->align) | BinaryConsts::HasBackingArrayMask;
   o << U32LEB(alignmentBits);
   parent.writeIndexedHeapType(curr->ref->type.getHeapType());
+  o << U32LEB(curr->offset);
 }
 
 void BinaryInstWriter::visitArrayLen(ArrayLen* curr) {
@@ -2815,7 +2882,7 @@ void BinaryInstWriter::visitArrayLen(ArrayLen* curr) {
 }
 
 void BinaryInstWriter::visitArrayCopy(ArrayCopy* curr) {
-  if (curr->srcRef->type.isNull() || curr->destRef->type.isNull()) {
+  if (curr->srcRef->type.isBottomRef() || curr->destRef->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -2826,7 +2893,7 @@ void BinaryInstWriter::visitArrayCopy(ArrayCopy* curr) {
 }
 
 void BinaryInstWriter::visitArrayFill(ArrayFill* curr) {
-  if (curr->ref->type.isNull()) {
+  if (curr->ref->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -2836,7 +2903,7 @@ void BinaryInstWriter::visitArrayFill(ArrayFill* curr) {
 }
 
 void BinaryInstWriter::visitArrayInitData(ArrayInitData* curr) {
-  if (curr->ref->type.isNull()) {
+  if (curr->ref->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -2847,7 +2914,7 @@ void BinaryInstWriter::visitArrayInitData(ArrayInitData* curr) {
 }
 
 void BinaryInstWriter::visitArrayInitElem(ArrayInitElem* curr) {
-  if (curr->ref->type.isNull()) {
+  if (curr->ref->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -2858,7 +2925,7 @@ void BinaryInstWriter::visitArrayInitElem(ArrayInitElem* curr) {
 }
 
 void BinaryInstWriter::visitArrayRMW(ArrayRMW* curr) {
-  if (curr->ref->type.isNull()) {
+  if (curr->ref->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -2888,7 +2955,7 @@ void BinaryInstWriter::visitArrayRMW(ArrayRMW* curr) {
 }
 
 void BinaryInstWriter::visitArrayCmpxchg(ArrayCmpxchg* curr) {
-  if (curr->ref->type.isNull()) {
+  if (curr->ref->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -2917,14 +2984,6 @@ void BinaryInstWriter::visitRefAs(RefAs* curr) {
 }
 
 void BinaryInstWriter::visitStringNew(StringNew* curr) {
-  if (curr->ref->type.isNull()) {
-    // This is a bottom type, so this is an array-receiving operation that does
-    // not receive an array. The spec allows this, but V8 does not, see
-    // https://github.com/WebAssembly/stringref/issues/66
-    // For now, just emit an unreachable here as this will definitely trap.
-    emitUnreachable();
-    return;
-  }
   o << static_cast<int8_t>(BinaryConsts::GCPrefix);
   switch (curr->op) {
     case StringNewLossyUTF8Array:
@@ -2962,11 +3021,6 @@ void BinaryInstWriter::visitStringMeasure(StringMeasure* curr) {
 }
 
 void BinaryInstWriter::visitStringEncode(StringEncode* curr) {
-  if (curr->str->type.isNull()) {
-    // See visitStringNew.
-    emitUnreachable();
-    return;
-  }
   o << static_cast<int8_t>(BinaryConsts::GCPrefix);
   switch (curr->op) {
     case StringEncodeLossyUTF8Array:
@@ -3005,60 +3059,13 @@ void BinaryInstWriter::visitStringTest(StringTest* curr) {
 }
 
 void BinaryInstWriter::visitStringWTF16Get(StringWTF16Get* curr) {
-  // We need to convert the ref operand to a stringview, but it is under the pos
-  // operand. Put the i32 in a scratch local, emit the conversion, then get the
-  // i32 back onto the stack. If `pos` is a local.get anyway, then we can skip
-  // the scratch local.
-  bool posDeferred = false;
-  Index posIndex;
-  if (auto* get = curr->pos->dynCast<LocalGet>()) {
-    assert(deferredGets.contains(get));
-    posDeferred = true;
-    posIndex = mappedLocals[{get->index, 0}];
-  } else {
-    posIndex = scratchLocals[Type::i32];
-  }
-
-  if (!posDeferred) {
-    o << static_cast<int8_t>(BinaryConsts::LocalSet) << U32LEB(posIndex);
-  }
   o << static_cast<int8_t>(BinaryConsts::GCPrefix)
-    << U32LEB(BinaryConsts::StringAsWTF16);
-  o << static_cast<int8_t>(BinaryConsts::LocalGet) << U32LEB(posIndex);
-  o << static_cast<int8_t>(BinaryConsts::GCPrefix)
-    << U32LEB(BinaryConsts::StringViewWTF16GetCodePoint);
+    << U32LEB(BinaryConsts::StringWTF16Get);
 }
 
 void BinaryInstWriter::visitStringSliceWTF(StringSliceWTF* curr) {
-  // We need to convert the ref operand to a stringview, but it is buried under
-  // the start and end operands. Put the i32s in scratch locals, emit the
-  // conversion, then get the i32s back onto the stack. If both `start` and
-  // `end` are already local.gets, then we can skip the scratch locals.
-  bool deferred = false;
-  Index startIndex, endIndex;
-  auto* startGet = curr->start->dynCast<LocalGet>();
-  auto* endGet = curr->end->dynCast<LocalGet>();
-  if (startGet && endGet) {
-    assert(deferredGets.contains(startGet));
-    assert(deferredGets.contains(endGet));
-    deferred = true;
-    startIndex = mappedLocals[{startGet->index, 0}];
-    endIndex = mappedLocals[{endGet->index, 0}];
-  } else {
-    startIndex = scratchLocals[Type::i32];
-    endIndex = startIndex + 1;
-  }
-
-  if (!deferred) {
-    o << static_cast<int8_t>(BinaryConsts::LocalSet) << U32LEB(endIndex);
-    o << static_cast<int8_t>(BinaryConsts::LocalSet) << U32LEB(startIndex);
-  }
   o << static_cast<int8_t>(BinaryConsts::GCPrefix)
-    << U32LEB(BinaryConsts::StringAsWTF16);
-  o << static_cast<int8_t>(BinaryConsts::LocalGet) << U32LEB(startIndex);
-  o << static_cast<int8_t>(BinaryConsts::LocalGet) << U32LEB(endIndex);
-  o << static_cast<int8_t>(BinaryConsts::GCPrefix)
-    << U32LEB(BinaryConsts::StringViewWTF16Slice);
+    << U32LEB(BinaryConsts::StringSliceWTF);
 }
 
 void BinaryInstWriter::visitContNew(ContNew* curr) {
@@ -3072,7 +3079,7 @@ void BinaryInstWriter::visitSuspend(Suspend* curr) {
 }
 
 void BinaryInstWriter::visitContBind(ContBind* curr) {
-  if (curr->cont->type.isNull()) {
+  if (curr->cont->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -3082,7 +3089,7 @@ void BinaryInstWriter::visitContBind(ContBind* curr) {
 }
 
 void BinaryInstWriter::visitResume(Resume* curr) {
-  if (curr->cont->type.isNull()) {
+  if (curr->cont->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -3106,7 +3113,7 @@ void BinaryInstWriter::visitResume(Resume* curr) {
 }
 
 void BinaryInstWriter::visitResumeThrow(ResumeThrow* curr) {
-  if (curr->cont->type.isNull()) {
+  if (curr->cont->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -3134,7 +3141,7 @@ void BinaryInstWriter::visitResumeThrow(ResumeThrow* curr) {
 }
 
 void BinaryInstWriter::visitStackSwitch(StackSwitch* curr) {
-  if (curr->cont->type.isNull()) {
+  if (curr->cont->type.isBottomRef()) {
     emitUnreachable();
     return;
   }
@@ -3158,6 +3165,14 @@ void BinaryInstWriter::emitFunctionEnd() {
 
 void BinaryInstWriter::emitUnreachable() {
   o << static_cast<int8_t>(BinaryConsts::Unreachable);
+}
+
+void BinaryInstWriter::emitUnreachableLocalSet(Index index) {
+  LocalSet set;
+  set.index = index;
+  set.type = Type::none;
+  set.value = nullptr;
+  visitLocalSet(&set);
 }
 
 void BinaryInstWriter::mapLocalsAndEmitHeader() {
@@ -3208,9 +3223,12 @@ void BinaryInstWriter::mapLocalsAndEmitHeader() {
     return;
   }
 
-  for (auto type : func->vars) {
-    for (const auto& t : type) {
-      noteLocalType(t);
+  Index varBase = func->getVarIndexBase();
+  for (Index i = 0; i < func->vars.size(); i++) {
+    if (parent.isLocalUsed(func, varBase + i)) {
+      for (const auto& t : func->vars[i]) {
+        noteLocalType(t);
+      }
     }
   }
 
@@ -3244,17 +3262,19 @@ void BinaryInstWriter::mapLocalsAndEmitHeader() {
   // locals are grouped by type, start by calculating the base indices for each
   // type.
   TypeIndexMap nextFreeIndex(parent.getModule()->features);
-  Index baseIndex = func->getVarIndexBase();
+  Index baseIndex = varBase;
   for (auto& type : localTypes) {
     nextFreeIndex[type] = baseIndex;
     baseIndex += numLocalsByType[type];
   }
 
   // Map the IR index pairs to indices.
-  for (Index i = func->getVarIndexBase(); i < func->getNumLocals(); i++) {
-    Index j = 0;
-    for (const auto& type : func->getLocalType(i)) {
-      mappedLocals[{i, j++}] = nextFreeIndex[type]++;
+  for (Index i = varBase; i < func->getNumLocals(); i++) {
+    if (parent.isLocalUsed(func, i)) {
+      Index j = 0;
+      for (const auto& type : func->getLocalType(i)) {
+        mappedLocals[{i, j++}] = nextFreeIndex[type]++;
+      }
     }
   }
 
@@ -3305,41 +3325,6 @@ BinaryInstWriter::TypeIndexMap BinaryInstWriter::countScratchLocals() {
         auto& count = scratches[curr->type];
         count = std::max(count, 1u);
       }
-    }
-
-    void visitStringWTF16Get(StringWTF16Get* curr) {
-      if (curr->type == Type::unreachable) {
-        return;
-      }
-      // If `pos` already a local.get, we can defer emitting that local.get
-      // instead of using a scratch local.
-      if (auto* get = curr->pos->dynCast<LocalGet>()) {
-        parent.deferredGets.insert(get);
-        return;
-      }
-      // Scratch local to hold the `pos` value while we emit a stringview
-      // conversion for the `ref` value.
-      auto& count = scratches[Type::i32];
-      count = std::max(count, 1u);
-    }
-
-    void visitStringSliceWTF(StringSliceWTF* curr) {
-      if (curr->type == Type::unreachable) {
-        return;
-      }
-      // If `start` and `end` are already local.gets, we can defer emitting
-      // those gets instead of using scratch locals.
-      auto* startGet = curr->start->dynCast<LocalGet>();
-      auto* endGet = curr->end->dynCast<LocalGet>();
-      if (startGet && endGet) {
-        parent.deferredGets.insert(startGet);
-        parent.deferredGets.insert(endGet);
-        return;
-      }
-      // Scratch locals to hold the `start` and `end` values while we emit a
-      // stringview conversion for the `ref` value.
-      auto& count = scratches[Type::i32];
-      count = std::max(count, 2u);
     }
 
     // As mentioned in BinaryInstWriter::visitBreak, the type of br_if with a
@@ -3467,14 +3452,8 @@ void BinaryInstWriter::emitMemoryAccess(size_t alignment,
                                         uint64_t offset,
                                         Name memory,
                                         MemoryOrder order,
-                                        bool isRMW,
-                                        BackingType backing) {
+                                        bool isRMW) {
   uint32_t alignmentBits = Bits::log2(alignment ? alignment : bytes);
-  if (backing == BackingType::Array) {
-    alignmentBits |= BinaryConsts::HasBackingArrayMask;
-    o << U32LEB(alignmentBits);
-    return;
-  }
   uint32_t memoryIdx = parent.getMemoryIndex(memory);
 
   bool shouldWriteMemoryOrder = false;
@@ -3484,7 +3463,8 @@ void BinaryInstWriter::emitMemoryAccess(size_t alignment,
     case MemoryOrder::Unordered:
     case MemoryOrder::SeqCst:
       break;
-    case MemoryOrder::AcqRel: {
+    case MemoryOrder::AcqRel:
+    case MemoryOrder::Relaxed: {
       shouldWriteMemoryOrder = true;
       alignmentBits |= BinaryConsts::HasMemoryOrderMask;
       break;
@@ -3547,6 +3527,13 @@ public:
   void emitUnreachable() {
     stackIR.push_back(makeStackInst(Builder(module).makeUnreachable()));
   }
+  void emitUnreachableLocalSet(Index i) {
+    Builder builder(module);
+    auto unreachable = builder.makeUnreachable();
+    auto set = builder.makeLocalSet(i, unreachable);
+    emit(unreachable);
+    emit(set);
+  }
   void emitDebugLocation(Expression* curr) {}
 
   StackIR& getStackIR() { return stackIR; }
@@ -3562,39 +3549,22 @@ private:
 };
 
 void StackIRGenerator::emit(Expression* curr) {
-  StackInst* stackInst = nullptr;
-  if (curr->is<Block>()) {
-    stackInst = makeStackInst(StackInst::BlockBegin, curr);
-  } else if (curr->is<If>()) {
-    stackInst = makeStackInst(StackInst::IfBegin, curr);
-  } else if (curr->is<Loop>()) {
-    stackInst = makeStackInst(StackInst::LoopBegin, curr);
-  } else if (curr->is<Try>()) {
-    stackInst = makeStackInst(StackInst::TryBegin, curr);
-  } else if (curr->is<TryTable>()) {
-    stackInst = makeStackInst(StackInst::TryTableBegin, curr);
-  } else {
-    stackInst = makeStackInst(curr);
+  // Match BinaryInstWriter (and PrintSExpression::visitExpression), which emits
+  // unreachable instead of instructions whose type immediate cannot be written
+  // (see BinaryInstWriter::visitCallRef, visitRefCast, visitStructGet, etc.).
+  if (Properties::hasUnwritableTypeImmediate(curr)) {
+    emitUnreachable();
+    return;
   }
-  stackIR.push_back(stackInst);
+  auto op = Properties::isControlFlowStructure(curr)
+              ? StackInst::ControlFlowBegin
+              : StackInst::Basic;
+  stackIR.push_back(makeStackInst(op, curr));
 }
 
 void StackIRGenerator::emitScopeEnd(Expression* curr) {
-  StackInst* stackInst = nullptr;
-  if (curr->is<Block>()) {
-    stackInst = makeStackInst(StackInst::BlockEnd, curr);
-  } else if (curr->is<If>()) {
-    stackInst = makeStackInst(StackInst::IfEnd, curr);
-  } else if (curr->is<Loop>()) {
-    stackInst = makeStackInst(StackInst::LoopEnd, curr);
-  } else if (curr->is<Try>()) {
-    stackInst = makeStackInst(StackInst::TryEnd, curr);
-  } else if (curr->is<TryTable>()) {
-    stackInst = makeStackInst(StackInst::TryTableEnd, curr);
-  } else {
-    WASM_UNREACHABLE("unexpected expr type");
-  }
-  stackIR.push_back(stackInst);
+  assert(Properties::isControlFlowStructure(curr));
+  stackIR.push_back(makeStackInst(StackInst::ControlFlowEnd, curr));
 }
 
 StackInst* StackIRGenerator::makeStackInst(StackInst::Op op,
@@ -3602,45 +3572,37 @@ StackInst* StackIRGenerator::makeStackInst(StackInst::Op op,
   auto* ret = module.allocator.alloc<StackInst>();
   ret->op = op;
   ret->origin = origin;
-  auto stackType = origin->type;
-  if (Properties::isControlFlowStructure(origin)) {
-    if (stackType == Type::unreachable) {
-      // There are no unreachable blocks, loops, ifs, trys, or try_tables. we
-      // emit extra unreachables to fix that up, so that they are valid as
-      // having none type.
-      stackType = Type::none;
-    } else if (op != StackInst::BlockEnd && op != StackInst::IfEnd &&
-               op != StackInst::LoopEnd && op != StackInst::TryEnd &&
-               op != StackInst::TryTableEnd) {
-      // If a concrete type is returned, we mark the end of the construct has
-      // having that type (as it is pushed to the value stack at that point),
-      // other parts are marked as none).
-      stackType = Type::none;
-    }
-  }
-  ret->type = stackType;
   return ret;
 }
 
 ModuleStackIR::ModuleStackIR(Module& wasm, const PassOptions& options)
-  : analysis(wasm, [&](Function* func, StackIR& stackIR) {
-      if (func->imported()) {
-        return;
-      }
+  : analysis(wasm,
+             [&, DWARF = Debug::hasDWARFSections(wasm)](Function* func,
+                                                        FuncInfo& info) {
+               if (func->imported()) {
+                 return;
+               }
 
-      StackIRGenerator stackIRGen(wasm, func);
-      stackIRGen.write();
-      stackIR = std::move(stackIRGen.getStackIR());
+               StackIRGenerator stackIRGen(wasm, func);
+               stackIRGen.write();
+               info.stackIR = std::move(stackIRGen.getStackIR());
 
-      if (options.optimizeStackIR) {
-        StackIROptimizer optimizer(func, stackIR, options, wasm.features);
-        optimizer.run();
-      }
-    }) {}
+               if (options.optimizeStackIR) {
+                 StackIROptimizer optimizer(
+                   func, info.stackIR, options, wasm.features);
+                 optimizer.run();
+                 // Keep all locals when DWARF sections are present so local
+                 // indices stay unchanged for DWARF debug info, matching
+                 // BinaryInstWriter::mapLocalsAndEmitHeader().
+                 if (!DWARF) {
+                   info.usedLocals = optimizer.getUsedLocals();
+                 }
+               }
+             }) {}
 
 void StackIRToBinaryWriter::write() {
-  if (func->prologLocation) {
-    parent.writeDebugLocation(*func->prologLocation);
+  if (!func->prologLocation.empty()) {
+    parent.writeDebugLocation(func->prologLocation);
   }
   writer.mapLocalsAndEmitHeader();
   // Stack to track indices of catches within a try
@@ -3650,27 +3612,22 @@ void StackIRToBinaryWriter::write() {
       continue; // a nullptr is just something we can skip
     }
     switch (inst->op) {
-      case StackInst::TryBegin:
-        catchIndexStack.push_back(0);
+      case StackInst::ControlFlowBegin:
+        if (inst->origin->is<Try>()) {
+          catchIndexStack.push_back(0);
+        }
         [[fallthrough]];
-      case StackInst::Basic:
-      case StackInst::BlockBegin:
-      case StackInst::IfBegin:
-      case StackInst::LoopBegin:
-      case StackInst::TryTableBegin: {
+      case StackInst::Basic: {
         if (sourceMap) {
           parent.writeSourceMapLocation(inst->origin, func);
         }
-        writer.visit(inst->origin);
+        writer.visit(inst);
         break;
       }
-      case StackInst::TryEnd:
-        catchIndexStack.pop_back();
-        [[fallthrough]];
-      case StackInst::BlockEnd:
-      case StackInst::IfEnd:
-      case StackInst::LoopEnd:
-      case StackInst::TryTableEnd: {
+      case StackInst::ControlFlowEnd: {
+        if (inst->origin->is<Try>()) {
+          catchIndexStack.pop_back();
+        }
         writer.emitScopeEnd(inst->origin);
         break;
       }
@@ -3698,8 +3655,8 @@ void StackIRToBinaryWriter::write() {
   }
   // Indicate the debug location corresponding to the end opcode that
   // terminates the function code.
-  if (func->epilogLocation) {
-    parent.writeDebugLocation(*func->epilogLocation);
+  if (!func->epilogLocation.empty()) {
+    parent.writeDebugLocation(func->epilogLocation);
   } else {
     // The end opcode has no debug location.
     parent.writeNoDebugLocation();

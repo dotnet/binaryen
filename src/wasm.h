@@ -27,12 +27,14 @@
 #include <algorithm>
 #include <array>
 #include <cassert>
+#include <compare>
 #include <limits>
 #include <map>
 #include <optional>
 #include <ostream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "ir/import-names.h"
@@ -40,6 +42,7 @@
 #include "support/index.h"
 #include "support/mixed_arena.h"
 #include "support/name.h"
+#include "support/small_vector.h"
 #include "wasm-features.h"
 #include "wasm-type.h"
 
@@ -70,11 +73,10 @@ struct Address {
 
 enum class MemoryOrder : uint8_t {
   Unordered,
-  SeqCst,
+  Relaxed,
   AcqRel,
+  SeqCst,
 };
-
-enum class IRProfile { Normal, Poppy };
 
 // Operators
 
@@ -252,6 +254,8 @@ enum UnaryOp {
   ConvertSVecI16x8ToVecF16x8,
   ConvertUVecI16x8ToVecF16x8,
   PromoteLowVecF16x8ToVecF32x4,
+  DemoteZeroVecF32x4ToVecF16x8,
+  DemoteZeroVecF64x2ToVecF16x8,
 
   InvalidUnary
 };
@@ -514,7 +518,7 @@ enum BinaryOp {
   RelaxedMinVecF64x2,
   RelaxedMaxVecF64x2,
   RelaxedQ15MulrSVecI16x8,
-  DotI8x16I7x16SToVecI16x8,
+  RelaxedDotI8x16I7x16SToVecI16x8,
 
   InvalidBinary
 };
@@ -592,11 +596,11 @@ enum SIMDTernaryOp {
   RelaxedNmaddVecF32x4,
   RelaxedMaddVecF64x2,
   RelaxedNmaddVecF64x2,
-  LaneselectI8x16,
-  LaneselectI16x8,
-  LaneselectI32x4,
-  LaneselectI64x2,
-  DotI8x16I7x16AddSToVecI32x4,
+  RelaxedLaneselectI8x16,
+  RelaxedLaneselectI16x8,
+  RelaxedLaneselectI32x4,
+  RelaxedLaneselectI64x2,
+  RelaxedDotI8x16I7x16AddSToVecI32x4,
   // FP16
   MaddVecF16x8,
   NmaddVecF16x8,
@@ -638,6 +642,16 @@ enum StringEqOp {
   StringEqCompare,
 };
 
+enum WideIntAddSubOp {
+  AddInt128,
+  SubInt128,
+};
+
+enum WideIntMulOp {
+  MulWideSInt64,
+  MulWideUInt64,
+};
+
 //
 // Expressions
 //
@@ -660,6 +674,9 @@ enum StringEqOp {
 
 class Expression {
 public:
+  // The type of the expression: its *output*, not necessarily its input(s)
+  Type type = Type::none;
+
   enum Id : uint8_t {
     InvalidId = 0,
     BlockId,
@@ -766,13 +783,19 @@ public:
     ResumeThrowId,
     StackSwitchId,
     StructWaitId,
-    StructNotifyId,
+    WideIntAddSubId,
+    WideIntMulId,
+    WaitqueueNewId,
+    WaitqueueNotifyId,
+    PublishId,
     NumExpressionIds
   };
-  Id _id;
 
-  // the type of the expression: its *output*, not necessarily its input(s)
-  Type type = Type::none;
+  // Placing this *after* the Type allows tail-padding reuse on some ABIs: the
+  // ID is only 1 byte, leaving lots of padding on 64-bit systems, which
+  // derived classes can sometimes reuse (if they have a suitable field up
+  // front; the classes below are sorted to optimize that).
+  Id _id;
 
   Expression(Id id) : _id(id) {}
 
@@ -931,9 +954,9 @@ class Call : public SpecificExpression<Expression::CallId> {
 public:
   Call(MixedArena& allocator) : operands(allocator) {}
 
+  bool isReturn = false;
   ExpressionList operands;
   Name target;
-  bool isReturn = false;
 
   void finalize();
 };
@@ -941,11 +964,12 @@ public:
 class CallIndirect : public SpecificExpression<Expression::CallIndirectId> {
 public:
   CallIndirect(MixedArena& allocator) : operands(allocator) {}
+
+  bool isReturn = false;
   HeapType heapType;
   ExpressionList operands;
   Expression* target;
   Name table;
-  bool isReturn = false;
 
   void finalize();
 };
@@ -999,11 +1023,12 @@ public:
 
   uint8_t bytes;
   bool signed_ = false;
+  MemoryOrder order = MemoryOrder::Unordered;
+
   Address offset;
   Address align;
   Expression* ptr;
   Name memory;
-  MemoryOrder order = MemoryOrder::Unordered;
 
   bool isAtomic() const { return order != MemoryOrder::Unordered; }
 
@@ -1018,13 +1043,14 @@ public:
   Store(MixedArena& allocator) : Store() {}
 
   uint8_t bytes;
+  MemoryOrder order = MemoryOrder::Unordered;
+
   Address offset;
   Address align;
   Expression* ptr;
   Expression* value;
   Type valueType;
   Name memory;
-  MemoryOrder order;
 
   bool isAtomic() const { return order != MemoryOrder::Unordered; }
 
@@ -1037,12 +1063,12 @@ public:
   AtomicRMW(MixedArena& allocator) : AtomicRMW() {}
 
   AtomicRMWOp op;
+  MemoryOrder order = MemoryOrder::SeqCst;
   uint8_t bytes;
   Address offset;
   Expression* ptr;
   Expression* value;
   Name memory;
-  MemoryOrder order = MemoryOrder::SeqCst;
 
   void finalize();
 };
@@ -1053,12 +1079,12 @@ public:
   AtomicCmpxchg(MixedArena& allocator) : AtomicCmpxchg() {}
 
   uint8_t bytes;
+  MemoryOrder order = MemoryOrder::SeqCst;
   Address offset;
   Expression* ptr;
   Expression* expected;
   Expression* replacement;
   Name memory;
-  MemoryOrder order = MemoryOrder::SeqCst;
 
   void finalize();
 };
@@ -1096,10 +1122,7 @@ public:
   AtomicFence() = default;
   AtomicFence(MixedArena& allocator) : AtomicFence() {}
 
-  // Current wasm threads only supports sequentially consistent atomics, but
-  // other orderings may be added in the future. This field is reserved for
-  // that, and currently set to 0.
-  uint8_t order = 0;
+  MemoryOrder order = MemoryOrder::SeqCst;
 };
 
 class Pause : public SpecificExpression<Expression::PauseId> {
@@ -1113,9 +1136,9 @@ public:
   SIMDExtract() = default;
   SIMDExtract(MixedArena& allocator) : SIMDExtract() {}
 
+  uint8_t index;
   SIMDExtractOp op;
   Expression* vec;
-  uint8_t index;
 
   void finalize();
 };
@@ -1125,9 +1148,9 @@ public:
   SIMDReplace() = default;
   SIMDReplace(MixedArena& allocator) : SIMDReplace() {}
 
+  uint8_t index;
   SIMDReplaceOp op;
   Expression* vec;
-  uint8_t index;
   Expression* value;
 
   void finalize();
@@ -1294,6 +1317,32 @@ public:
   // except for relationals
 
   bool isRelational();
+
+  void finalize();
+};
+
+class WideIntAddSub : public SpecificExpression<Expression::WideIntAddSubId> {
+public:
+  WideIntAddSub() = default;
+  WideIntAddSub(MixedArena& allocator) {}
+
+  WideIntAddSubOp op;
+  Expression* leftLow;
+  Expression* leftHigh;
+  Expression* rightLow;
+  Expression* rightHigh;
+
+  void finalize();
+};
+
+class WideIntMul : public SpecificExpression<Expression::WideIntMulId> {
+public:
+  WideIntMul() = default;
+  WideIntMul(MixedArena& allocator) {}
+
+  WideIntMulOp op;
+  Expression* left;
+  Expression* right;
 
   void finalize();
 };
@@ -1595,8 +1644,8 @@ public:
   TupleExtract() = default;
   TupleExtract(MixedArena& allocator) {}
 
-  Expression* tuple;
   Index index;
+  Expression* tuple;
 
   void finalize();
 };
@@ -1616,8 +1665,8 @@ public:
   I31Get() = default;
   I31Get(MixedArena& allocator) {}
 
-  Expression* i31;
   bool signed_ = false;
+  Expression* i31;
 
   void finalize();
 };
@@ -1625,9 +1674,10 @@ public:
 class CallRef : public SpecificExpression<Expression::CallRefId> {
 public:
   CallRef(MixedArena& allocator) : operands(allocator) {}
+
+  bool isReturn = false;
   ExpressionList operands;
   Expression* target;
-  bool isReturn = false;
 
   void finalize();
 };
@@ -1715,11 +1765,11 @@ public:
   StructGet() = default;
   StructGet(MixedArena& allocator) {}
 
-  Index index;
-  Expression* ref;
   // Packed fields have a sign.
   bool signed_ = false;
   MemoryOrder order = MemoryOrder::Unordered;
+  Index index;
+  Expression* ref;
 
   bool isAtomic() const { return order != MemoryOrder::Unordered; }
 
@@ -1731,10 +1781,10 @@ public:
   StructSet() = default;
   StructSet(MixedArena& allocator) {}
 
+  MemoryOrder order = MemoryOrder::Unordered;
   Index index;
   Expression* ref;
   Expression* value;
-  MemoryOrder order = MemoryOrder::Unordered;
 
   bool isAtomic() const { return order != MemoryOrder::Unordered; }
 
@@ -1747,10 +1797,10 @@ public:
   StructRMW(MixedArena& allocator) {}
 
   AtomicRMWOp op;
+  MemoryOrder order;
   Index index;
   Expression* ref;
   Expression* value;
-  MemoryOrder order;
 
   void finalize();
 };
@@ -1760,11 +1810,11 @@ public:
   StructCmpxchg() = default;
   StructCmpxchg(MixedArena& allocator) {}
 
+  MemoryOrder order;
   Index index;
   Expression* ref;
   Expression* expected;
   Expression* replacement;
-  MemoryOrder order;
 
   void finalize();
 };
@@ -1775,6 +1825,7 @@ public:
   StructWait(MixedArena& allocator) : StructWait() {}
 
   Expression* ref;
+  Expression* waitqueue;
   Expression* expected;
   Expression* timeout;
   Index index;
@@ -1782,14 +1833,32 @@ public:
   void finalize();
 };
 
-class StructNotify : public SpecificExpression<Expression::StructNotifyId> {
+class WaitqueueNew : public SpecificExpression<Expression::WaitqueueNewId> {
 public:
-  StructNotify() = default;
-  StructNotify(MixedArena& allocator) : StructNotify() {}
+  WaitqueueNew() = default;
+  WaitqueueNew(MixedArena& allocator) : WaitqueueNew() {}
+
+  void finalize();
+};
+
+class WaitqueueNotify
+  : public SpecificExpression<Expression::WaitqueueNotifyId> {
+public:
+  WaitqueueNotify() = default;
+  WaitqueueNotify(MixedArena& allocator) : WaitqueueNotify() {}
+
+  Expression* waitqueue;
+  Expression* count;
+
+  void finalize();
+};
+
+class Publish : public SpecificExpression<Expression::PublishId> {
+public:
+  Publish() = default;
+  Publish(MixedArena& allocator) : Publish() {}
 
   Expression* ref;
-  Expression* count;
-  Index index;
 
   void finalize();
 };
@@ -1848,11 +1917,11 @@ public:
   ArrayGet() = default;
   ArrayGet(MixedArena& allocator) {}
 
-  Expression* ref;
-  Expression* index;
   // Packed fields have a sign.
   bool signed_ = false;
   MemoryOrder order = MemoryOrder::Unordered;
+  Expression* ref;
+  Expression* index;
 
   bool isAtomic() const { return order != MemoryOrder::Unordered; }
 
@@ -1864,10 +1933,10 @@ public:
   ArraySet() = default;
   ArraySet(MixedArena& allocator) {}
 
+  MemoryOrder order = MemoryOrder::Unordered;
   Expression* ref;
   Expression* index;
   Expression* value;
-  MemoryOrder order = MemoryOrder::Unordered;
 
   bool isAtomic() const { return order != MemoryOrder::Unordered; }
 
@@ -1881,6 +1950,8 @@ public:
 
   uint8_t bytes;
   bool signed_ = false;
+  Address offset = 0;
+  Address align = 0;
   Expression* ref;
   Expression* index;
 
@@ -1893,6 +1964,8 @@ public:
   ArrayStore(MixedArena& allocator) {}
 
   uint8_t bytes;
+  Address offset = 0;
+  Address align = 0;
   Expression* ref;
   Expression* index;
   Expression* value;
@@ -1970,11 +2043,11 @@ public:
   ArrayRMW() = default;
   ArrayRMW(MixedArena& allocator) {}
 
+  MemoryOrder order;
   AtomicRMWOp op;
   Expression* ref;
   Expression* index;
   Expression* value;
-  MemoryOrder order;
 
   void finalize();
 };
@@ -1984,11 +2057,11 @@ public:
   ArrayCmpxchg() = default;
   ArrayCmpxchg(MixedArena& allocator) {}
 
+  MemoryOrder order;
   Expression* ref;
   Expression* index;
   Expression* expected;
   Expression* replacement;
-  MemoryOrder order;
 
   void finalize();
 };
@@ -2307,8 +2380,7 @@ struct CodeAnnotation {
   std::optional<bool> branchLikely;
 
   // Compilation Hints proposal.
-  static const uint8_t NeverInline = 0;
-  static const uint8_t AlwaysInline = 127;
+  enum { NeverInline = 0, AlwaysInline = 127 };
   std::optional<uint8_t> inline_;
 
   // Toolchain hints, see
@@ -2338,6 +2410,15 @@ struct CodeAnnotation {
   // optimize things like Java class constructors.
   bool idempotent = false;
 
+  // An inlining hint at the toolchain level, in contrast to inline_, above,
+  // which is for VMs. (E.g., one may want to not inline at the toolchain level
+  // to keep size small, and tell VMs to inline at runtime.)
+  std::optional<uint8_t> toolchainInline;
+
+  // A function or call that does not return: it may trap, throw an exception,
+  // or loop infinitely, etc., so execution does not continue after the call.
+  bool noReturn = false;
+
   bool operator==(const CodeAnnotation& other) const {
     return equalOnSemanticsPreserving(other) && equalOnSemanticsAltering(other);
   }
@@ -2351,7 +2432,8 @@ struct CodeAnnotation {
   // Compares annotations that *do* alter semantics.
   bool equalOnSemanticsAltering(const CodeAnnotation& other) const {
     return removableIfUnused == other.removableIfUnused &&
-           jsCalled == other.jsCalled && idempotent == other.idempotent;
+           jsCalled == other.jsCalled && idempotent == other.idempotent &&
+           noReturn == other.noReturn;
   }
 
   // Checks if no annotation is actually set.
@@ -2361,9 +2443,7 @@ struct CodeAnnotation {
 class Function : public Importable {
 public:
   // A non-nullable reference to a function type. Exact for defined functions.
-  // TODO: Inexact for imported functions.
   Type type = Type(Signature(), NonNullable, Exact);
-  IRProfile profile = IRProfile::Normal;
   std::vector<Type> vars; // non-param locals
 
   // The body of the function
@@ -2373,37 +2453,38 @@ public:
   std::unordered_map<Index, Name> localNames;
   std::unordered_map<Name, Index> localIndices;
 
+  // The label names in this function that were given explicitly - in the text
+  // format, in the binary name section, or through the C API - as opposed to
+  // the ones we generated ourselves. Only these are worth writing out to the
+  // name section. Label names are unique inside a function, so this keeps
+  // identifying the right labels even as optimizations replace the expressions
+  // that carry them. A name in here may no longer exist in the body, which is
+  // harmless.
+  std::unordered_set<Name> explicitLabelNames;
+
   // Source maps debugging info: map expression nodes to their file, line, col,
   // symbol name.
   struct DebugLocation {
-    BinaryLocation fileIndex = -1, lineNumber = -1, columnNumber = -1;
+    BinaryLocation fileIndex = BinaryLocation(-1),
+                   lineNumber = BinaryLocation(-1),
+                   columnNumber = BinaryLocation(-1);
     std::optional<BinaryLocation> symbolNameIndex;
-    bool operator==(const DebugLocation& other) const {
-      return fileIndex == other.fileIndex && lineNumber == other.lineNumber &&
-             columnNumber == other.columnNumber &&
-             symbolNameIndex == other.symbolNameIndex;
-    }
-    bool operator!=(const DebugLocation& other) const {
-      return !(*this == other);
-    }
-    bool operator<(const DebugLocation& other) const {
-      return fileIndex != other.fileIndex     ? fileIndex < other.fileIndex
-             : lineNumber != other.lineNumber ? lineNumber < other.lineNumber
-             : columnNumber != other.columnNumber
-               ? columnNumber < other.columnNumber
-               : symbolNameIndex < other.symbolNameIndex;
-    }
+    auto operator<=>(const DebugLocation& other) const = default;
     void dump() const {
       std::cerr << (symbolNameIndex ? symbolNameIndex.value() : -1) << " @ "
                 << fileIndex << ":" << lineNumber << ":" << columnNumber
                 << "\n";
     }
   };
-  // One can explicitly set the debug location of an expression to
-  // nullopt to stop the propagation of debug locations.
-  std::unordered_map<Expression*, std::optional<DebugLocation>> debugLocations;
-  std::optional<DebugLocation> prologLocation;
-  std::optional<DebugLocation> epilogLocation;
+  // DebugLocations holds the source location stack for an expression, ordered
+  // from outermost caller to innermost inlined frame (a single element for
+  // non-inlined code, or multiple elements when inlined). One can explicitly
+  // set the debug location of an expression to an empty vector to stop the
+  // propagation of debug locations.
+  using DebugLocations = SmallVector<DebugLocation, 1>;
+  std::unordered_map<Expression*, DebugLocations> debugLocations;
+  DebugLocations prologLocation;
+  DebugLocations epilogLocation;
 
   // General debugging info support: track instructions and the function itself.
   std::unordered_map<Expression*, BinaryLocations::Span> expressionLocations;
@@ -2423,12 +2504,14 @@ public:
   // about the function-level annotations.
   CodeAnnotation funcAnnotations;
 
-  // The effects for this function, if they have been computed. We use a shared
-  // ptr here to avoid compilation errors with the forward-declared
-  // EffectAnalyzer.
+  // The effects for this function, if they have been computed.
+  // Effects are shared within connected components of the function call graph.
+  // e.g. if A calls B and B calls A, then A and B's effects are exactly the
+  // same and they share the same EffectAnalyzer. The same applies for indirect
+  // calls when --closed-world is enabled (see Module::indirectCallEffects).
   //
   // See addsEffects() in pass.h for more details.
-  std::shared_ptr<EffectAnalyzer> effects;
+  std::shared_ptr<const EffectAnalyzer> effects;
 
   // Inlining metadata: whether to disallow full and/or partial inlining. This
   // is a toolchain-level hint. For more details, see Inlining.cpp.
@@ -2529,6 +2612,9 @@ public:
   Type type = Type(HeapType::func, Nullable);
   std::vector<Expression*> data;
 
+  bool isActive() const { return bool(table); }
+  bool isPassive() const { return !table; }
+
   ElementSegment() = default;
   ElementSegment(Name table,
                  Expression* offset,
@@ -2568,9 +2654,11 @@ public:
 class DataSegment : public Named {
 public:
   Name memory;
-  bool isPassive = false;
   Expression* offset = nullptr;
   std::vector<char> data; // TODO: optimize
+
+  bool isActive() const { return bool(memory); }
+  bool isPassive() const { return !memory; }
 };
 
 class Memory : public Importable {
@@ -2680,7 +2768,29 @@ public:
   Name name;
 
   std::unordered_map<HeapType, TypeNames> typeNames;
+
+  // The source binary's type indices. Used in some cases for preserving
+  // ordering of types.
   std::unordered_map<HeapType, Index> typeIndices;
+
+  // Potential effects for bodies of indirect calls to this type. Populated by
+  // GlobalEffects when --closed-world is enabled. e.g. when we have a call to
+  // HeapType $A and functions $foo and $bar have types that are subtypes of $A,
+  // then an indirect call to $A has effects equal to the union of $foo and
+  // $bar.
+  //
+  // This is stored as a shared_ptr because effects are always shared within
+  // each connected component in the module's call graph. e.g. if A calls B
+  // and B calls A (directly or indirectly), then A and B have the same effects
+  // and can share an EffectAnalyzer. Also see Function::effects.
+  //
+  // This data is only meaningful for indirect calls. If no indirect call
+  // exists to a function, the data can be out of date (no effort is made to
+  // clean up the data if e.g. all indirect calls to a function are removed).
+  //
+  // TODO: Account for exactness here.
+  std::unordered_map<HeapType, std::shared_ptr<const EffectAnalyzer>>
+    indirectCallEffects;
 
   MixedArena allocator;
 

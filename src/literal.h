@@ -18,7 +18,10 @@
 #define wasm_literal_h
 
 #include <array>
+#include <compare>
 #include <iostream>
+#include <optional>
+#include <variant>
 
 #include "support/bits.h"
 #include "support/hash.h"
@@ -43,28 +46,18 @@ class Literal {
     // Note: i31 is stored in the |i32| field, with the lower 31 bits containing
     // the value if there is one, and the highest bit containing whether there
     // is a value. Thus, a null is |i32 === 0|.
-    //
-    // Externref payloads, which serve to differentiate different external
-    // references but are otherwise meaningless, are also stored in the i32
-    // field, with their low bit set to differentiate an externref with a
-    // payload from an externalized internal reference, which uses the gcData
-    // field instead. This scheme supports 31 bits of payload for externrefs,
-    // which should be sufficient for spec test and fuzzing purposes, but if we
-    // need more bits we can use the i64 field instead. This scheme also depends
-    // on the low bit of a shared_ptr not being used.
     int32_t i32;
     int64_t i64;
     uint8_t v128[16];
     // A reference to Function data.
     std::shared_ptr<FuncData> funcData;
-    // A reference to GC data, either a Struct or an Array. For both of those we
-    // store the referred data as a Literals object (which is natural for an
-    // Array, and for a Struct, is just the fields in order). The type is used
-    // to indicate whether this is a Struct or an Array, and of what type. We
-    // also use this to store String data, as it is similarly stored on the
-    // heap. For externalized or internalized references (including strings),
-    // gcData holds a single value, which is the wrapped internal or external
-    // reference.
+    // A reference to GC data, used for structs, arrays, strings, externrefs,
+    // and internalized externrefs. The GCData contains the struct or array
+    // fields, or the characters in the string. Externrefs are either
+    // externalized internal references, in which case the GCData will contain
+    // the internal reference, or a host reference, in which case the GCData
+    // will contain an i32 payload. Internalized references contain the wrapped
+    // externref in the GCData.
     std::shared_ptr<GCData> gcData;
     // A reference to Exn data.
     std::shared_ptr<ExnData> exnData;
@@ -116,7 +109,7 @@ public:
   bool isContinuation() const { return type.isContinuation(); }
   bool isString() const { return type.isString(); }
 
-  bool isNull() const { return type.isNull(); }
+  bool isNull() const { return type.isBottomRef(); }
 
   bool isZero() const {
     switch (type.getBasic()) {
@@ -222,7 +215,11 @@ public:
     }
   }
 
-  static Literal makeFromMemory(void* p, Type type);
+  // Reads a value of the given type from memory. For i32, a smaller byteSize
+  // (1 or 2) can be given to read a sign-extended packed value. By default the
+  // full size of the type is read.
+  static Literal makeFromMemory(
+    const void* p, Type type, std::optional<unsigned> byteSize = std::nullopt);
 
   static Literal makeSignedMin(Type type) {
     switch (type.getBasic()) {
@@ -266,11 +263,7 @@ public:
     lit.i32 = value | 0x80000000;
     return lit;
   }
-  static Literal makeExtern(int32_t payload, Shareability share) {
-    auto lit = Literal(Type(HeapTypes::ext.getBasic(share), NonNullable));
-    lit.i32 = (payload << 1) | 1;
-    return lit;
-  }
+  static Literal makeExtern(int32_t payload, Shareability share);
   // Wasm has nondeterministic rules for NaN propagation in some operations. For
   // example. f32.neg is deterministic and just flips the sign, even of a NaN,
   // but f32.add is nondeterministic, and if one or more of the inputs is a NaN,
@@ -308,14 +301,8 @@ public:
     // Cast to unsigned for the left shift to avoid undefined behavior.
     return signed_ ? int32_t((uint32_t(i32) << 1)) >> 1 : (i32 & 0x7fffffff);
   }
-  bool hasExternPayload() const {
-    assert(type.getHeapType().isMaybeShared(HeapType::ext));
-    return (i32 & 1) == 1;
-  }
-  int32_t getExternPayload() const {
-    assert(hasExternPayload());
-    return int32_t(uint32_t(i32) >> 1);
-  }
+  bool hasExternPayload() const;
+  int32_t getExternPayload() const;
   int64_t geti64() const {
     assert(type == Type::i64);
     return i64;
@@ -332,6 +319,12 @@ public:
   Name getFunc() const;
   std::shared_ptr<FuncData> getFuncData() const;
   std::shared_ptr<GCData> getGCData() const;
+  size_t getNumElements() const;
+  Literal getElement(size_t index, bool signed_ = false) const;
+  void setElement(size_t index, Literal value);
+  bool isRawBytes() const;
+  const std::vector<uint8_t>& getRawBytes() const;
+  std::vector<uint8_t>& getRawBytes();
   std::shared_ptr<ExnData> getExnData() const;
   std::shared_ptr<ContData> getContData() const;
 
@@ -375,11 +368,11 @@ public:
   // be compared bitwise (which means that a Literal containing a nan
   // would be equal to itself, if the bits are equal).
   bool operator==(const Literal& other) const;
-  bool operator!=(const Literal& other) const;
+  std::strong_ordering operator<=>(const Literal& other) const;
 
-  bool isNaN();
-  bool isCanonicalNaN();
-  bool isArithmeticNaN();
+  bool isNaN() const;
+  bool isCanonicalNaN() const;
+  bool isArithmeticNaN() const;
 
   static uint32_t NaNPayload(float f);
   static uint64_t NaNPayload(double f);
@@ -444,9 +437,10 @@ public:
   Literal rotL(const Literal& other) const;
   Literal rotR(const Literal& other) const;
 
-  // Note that these functions perform equality checks based
-  // on the type of the literal, so that (unlike the == operator)
-  // a float nan would not be identical to itself.
+  // Note that these functions perform equality checks based on the type of the
+  // literal, and using the wasm semantics. That is, eq() works like i32.eq or
+  // ref.eq. For example, f32.eq of 0 and -0 returns 1 (they are equal), while
+  // the == operator would return false (because they are different Literals).
   Literal eq(const Literal& other) const;
   Literal ne(const Literal& other) const;
   Literal ltS(const Literal& other) const;
@@ -724,6 +718,8 @@ public:
   Literal demoteZeroToF32x4() const;
   Literal promoteLowToF64x2() const;
   Literal promoteLowF16x8ToF32x4() const;
+  Literal demoteZeroF32x4ToF16x8() const;
+  Literal demoteZeroF64x2ToF16x8() const;
   Literal truncSatToSI16x8() const;
   Literal truncSatToUI16x8() const;
   Literal convertSToF16x8() const;
@@ -800,16 +796,66 @@ std::ostream& operator<<(std::ostream& o, wasm::Literals literals);
 // A GC Struct, Array, or String is a set of values with a type saying how it
 // should be interpreted.
 struct GCData {
-  // The element or field values.
-  Literals values;
+  // The element or field values. Primitive numeric arrays use raw byte buffers
+  // (std::vector<uint8_t>), while reference arrays, structs, strings, and other
+  // reference allocations use Literals.
+  std::variant<std::vector<uint8_t>, Literals> storage;
 
   // The descriptor, if it exists, or null.
   Literal desc;
 
   GCData(Literals&& values,
          const Literal& desc = Literal::makeNull(HeapType::none))
-    : values(std::move(values)), desc(desc) {}
+    : storage(std::move(values)), desc(desc) {}
+
+  GCData(std::vector<uint8_t>&& data,
+         const Literal& desc = Literal::makeNull(HeapType::none))
+    : storage(std::move(data)), desc(desc) {}
+
+  bool isRawBytes() const {
+    return std::holds_alternative<std::vector<uint8_t>>(storage);
+  }
+
+  const std::vector<uint8_t>& getRawBytes() const {
+    return std::get<std::vector<uint8_t>>(storage);
+  }
+
+  std::vector<uint8_t>& getRawBytes() {
+    return std::get<std::vector<uint8_t>>(storage);
+  }
+
+  const Literals& getLiterals() const { return std::get<Literals>(storage); }
+
+  Literals& getLiterals() { return std::get<Literals>(storage); }
 };
+
+inline bool Literal::isRawBytes() const {
+  assert(isData());
+  return gcData->isRawBytes();
+}
+
+inline const std::vector<uint8_t>& Literal::getRawBytes() const {
+  assert(isData());
+  return gcData->getRawBytes();
+}
+
+inline std::vector<uint8_t>& Literal::getRawBytes() {
+  assert(isData());
+  return gcData->getRawBytes();
+}
+
+inline bool Literal::hasExternPayload() const {
+  if (isNull()) {
+    return false;
+  }
+  assert(type.getHeapType().isMaybeShared(HeapType::ext));
+  return gcData->getLiterals()[0].type == Type::i32;
+}
+
+inline int32_t Literal::getExternPayload() const {
+  assert(hasExternPayload());
+  return gcData->getLiterals()[0].geti32();
+}
 
 } // namespace wasm
 
@@ -855,6 +901,14 @@ template<> struct hash<wasm::Literal> {
         wasm::rehash(digest, a.geti31(true));
         return digest;
       }
+      if (type.isMaybeShared(wasm::HeapType::ext)) {
+        if (a.hasExternPayload()) {
+          wasm::rehash(digest, a.getExternPayload());
+          return digest;
+        }
+        wasm::rehash(digest, (*this)(a.internalize()));
+        return digest;
+      }
       if (type.isMaybeShared(wasm::HeapType::any)) {
         // This may be an extern string that was internalized to |any|. Undo
         // that to get the actual value. (Rehash here with the existing digest,
@@ -864,7 +918,7 @@ template<> struct hash<wasm::Literal> {
         return digest;
       }
       if (a.type.isString()) {
-        auto& values = a.getGCData()->values;
+        auto& values = a.getGCData()->getLiterals();
         wasm::rehash(digest, values.size());
         for (auto c : values) {
           wasm::rehash(digest, c.getInteger());

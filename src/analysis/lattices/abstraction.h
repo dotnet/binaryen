@@ -20,11 +20,8 @@
 #include <variant>
 
 #include "../lattice.h"
-#include "support/utilities.h"
-
-#if __cplusplus >= 202002L
 #include "analysis/lattices/bool.h"
-#endif
+#include "support/utilities.h"
 
 #ifndef wasm_analysis_lattices_abstraction_h
 #define wasm_analysis_lattices_abstraction_h
@@ -218,9 +215,7 @@ private:
   }
 };
 
-#if __cplusplus >= 202002L
 static_assert(Lattice<Abstraction<Bool, Bool, Bool>>);
-#endif
 
 } // namespace wasm::analysis
 

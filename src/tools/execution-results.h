@@ -143,6 +143,11 @@ public:
     }
   }
 
+  void init(Module& wasm, ModuleRunner& instance_) override {
+    ShellExternalInterface::init(wasm, instance_);
+    instance = &instance_;
+  }
+
   Literal getImportedFunction(Function* import) override {
     if (linkedInstances.contains(import->module)) {
       return getImportInstance(import)->getExportedFunction(import->base);
@@ -180,6 +185,9 @@ public:
             }
           }
           std::cout << "]\n";
+          if (import->base == "log-branch") {
+            return arguments[0];
+          }
           return {};
         } else if (import->base == "throw") {
           // Throw something, depending on the value of the argument. 0 means
@@ -195,7 +203,10 @@ public:
           // Check for errors here, duplicating tableLoad(), because that will
           // trap, and we just want to throw an exception (the same as JS
           // would).
-          if (!exportedTable) {
+          //
+          // Note that we trap if we are in the start, as exports do not exist
+          // yet.
+          if (!exportedTable || instance->inStart) {
             throwJSException();
           }
           auto index = arguments[0].getUnsigned();
@@ -205,7 +216,7 @@ public:
           }
           return table->get(index);
         } else if (import->base == "table-set") {
-          if (!exportedTable) {
+          if (!exportedTable || instance->inStart) {
             throwJSException();
           }
           auto index = arguments[0].getUnsigned();
@@ -270,7 +281,7 @@ public:
     };
     // Use a null instance because this is a host function.
     return Literal(std::make_shared<FuncData>(import->name, nullptr, f),
-                   import->type);
+                   import->type.with(Exact));
   }
 
   void throwJSException() {
@@ -281,6 +292,12 @@ public:
   }
 
   Literals callExportAsJS(Index index) {
+    if (instance->inStart) {
+      // No exports are even available yet. JS throws on trying to call an
+      // undefined (which is what we get when we read from the un-populated list
+      // of exports).
+      throwJSException();
+    }
     if (index >= wasm.exports.size()) {
       // No export.
       throwJSException();
@@ -363,8 +380,6 @@ public:
     }
     return false;
   }
-
-  void setModuleRunner(ModuleRunner* instance_) { instance = instance_; }
 };
 
 class FuzzerImportResolver
@@ -409,7 +424,7 @@ class FuzzerImportResolver
     // fuzz_shell.js.
     Index payload = 0;
     for (auto name : {name.module, name.name}) {
-      for (auto c : name.str) {
+      for (auto c : name.view()) {
         payload = (payload + static_cast<Index>(c)) % 251;
       }
     }
@@ -467,7 +482,10 @@ struct ExecutionResults {
         secondInterface = std::make_unique<LoggingExternalInterface>(
           loggings, *second, linkedInstances);
         secondInstance = std::make_shared<ModuleRunner>(
-          *second, secondInterface.get(), linkedInstances);
+          *second,
+          secondInterface.get(),
+          linkedInstances,
+          std::make_shared<FuzzerImportResolver>(linkedInstances));
         instantiate(*secondInstance, *secondInterface);
       }
 
@@ -484,6 +502,8 @@ struct ExecutionResults {
       // This should be ignored and not compared with, as optimizations can
       // change whether a host limit is reached.
       ignore = true;
+    } catch (const WasmException&) {
+      std::cout << "[exception thrown: failed to instantiate module]\n";
     }
   }
 
@@ -493,7 +513,6 @@ struct ExecutionResults {
     // SIMD instructions.
     instance.setRelaxedBehavior(ModuleRunner::RelaxedBehavior::Execute);
     instance.instantiate();
-    interface.setModuleRunner(&instance);
   }
 
   void callExports(Module& wasm, ModuleRunner& instance) {

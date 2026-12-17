@@ -44,7 +44,7 @@
 //
 
 #include "ir/drop.h"
-#include "ir/eh-utils.h"
+#include "ir/effects.h"
 #include "ir/possible-contents.h"
 #include "ir/properties.h"
 #include "ir/utils.h"
@@ -97,8 +97,8 @@ struct GUFAOptimizer
   std::unordered_map<Expression*, PossibleContents> newContents;
 
   Expression* replaceCurrent(Expression* rep) {
+    optimized = true;
     newContents[rep] = oracle.getContents(getCurrent());
-
     return WalkerPass<
       PostWalker<GUFAOptimizer,
                  UnifiedExpressionVisitor<GUFAOptimizer>>>::replaceCurrent(rep);
@@ -140,7 +140,6 @@ struct GUFAOptimizer
       // code.
       replaceCurrent(getDroppedChildrenAndAppend(
         curr, wasm, options, builder.makeUnreachable()));
-      optimized = true;
       return;
     }
 
@@ -150,10 +149,10 @@ struct GUFAOptimizer
       return;
     }
 
-    if (Properties::getMemoryOrder(curr) != MemoryOrder::Unordered) {
-      // This load might synchronize with some store, and if we replaced the
-      // load with a constant or with a load from a global, it would not
-      // synchronize with that store anymore.
+    if (ShallowEffectAnalyzer(options, wasm, curr).hasSynchronization()) {
+      // This operation might synchronize with another thread, and if we
+      // replaced it with a constant or with a load from a global, it would
+      // not synchronize anymore.
       return;
     }
 
@@ -169,7 +168,6 @@ struct GUFAOptimizer
     //       valid here.
     if (Type::isSubType(c->type, curr->type)) {
       replaceCurrent(getDroppedChildrenAndAppend(curr, wasm, options, c));
-      optimized = true;
     } else {
       // The type is not compatible: we cannot place |c| in this location, even
       // though we have proven it is the only value possible here.
@@ -214,7 +212,6 @@ struct GUFAOptimizer
         assert(Properties::isConstantExpression(c));
         replaceCurrent(getDroppedChildrenAndAppend(
           curr, wasm, options, builder.makeUnreachable()));
-        optimized = true;
       }
     }
   }
@@ -320,9 +317,6 @@ struct GUFAOptimizer
     if (!optimized) {
       return;
     }
-
-    // We may add blocks around pops, which we must fix up.
-    EHUtils::handleBlockNestedPops(func, *getModule());
 
     // If we are in "optimizing" mode, we'll also run some more passes on this
     // function that we just optimized. If not, leave now.

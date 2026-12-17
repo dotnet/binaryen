@@ -34,17 +34,14 @@ bool Intrinsics::isCallWithoutEffects(Function* func) {
   Fatal() << "Unrecognized intrinsic";
 }
 
-Call* Intrinsics::isCallWithoutEffects(Expression* curr) {
-  if (auto* call = curr->dynCast<Call>()) {
-    // The target function may not exist if the module is still being
-    // constructed.
-    if (auto* func = module.getFunctionOrNull(call->target)) {
-      if (isCallWithoutEffects(func)) {
-        return call;
-      }
-    }
+bool Intrinsics::isCallWithoutEffects(Call* call) {
+  // The target function may not exist if the module is still being
+  // constructed.
+  if (auto* func = module.getFunctionOrNull(call->target)) {
+    return isCallWithoutEffects(func);
   }
-  return nullptr;
+
+  return false;
 }
 
 bool Intrinsics::isConfigureAll(Function* func) {
@@ -110,6 +107,15 @@ std::vector<Name> Intrinsics::getJSCalledFunctions() {
   }
 
   // ConfigureAlls in a start function make their functions callable.
+  //
+  // TODO: Rather than scan the start, which does not handle all cases
+  // (configureAll can be called from an export), we could remove this and
+  // expect users to mark all functions as jsCalled. The MarkJSCalled pass scans
+  // for configureAlls and emits that annotation, so users could basically run
+  // it, if they don't want to manually annotate. Then the code here could
+  // get unified into that pass. The errors above (like the elem segment not
+  // having the right size etc.) could then be improved and/or turned into
+  // warnings.
   if (module.start) {
     auto* start = module.getFunction(module.start);
     if (!start->imported()) {

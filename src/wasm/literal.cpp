@@ -16,6 +16,8 @@
 
 #include <cassert>
 #include <cmath>
+#include <unordered_map>
+#include <unordered_set>
 
 #include "emscripten-optimizer/simple_ast.h"
 #include "ir/bits.h"
@@ -26,6 +28,7 @@
 #include "support/string.h"
 #include "support/utilities.h"
 #include "wasm-interpreter.h"
+#include "wasm-type-printing.h"
 
 namespace wasm {
 
@@ -52,21 +55,27 @@ Literal::Literal(Type type) : type(type) {
     }
   }
 
-  if (type.isNull()) {
-    assert(type.isNullable() && !type.isExact());
+  if (type.isBottomRef()) {
+    assert(type.isNullableRef() && !type.isExact());
     new (&gcData) std::shared_ptr<GCData>();
     return;
   }
 
   if (type.isRef() && type.getHeapType().isMaybeShared(HeapType::i31)) {
-    assert(type.isNonNullable());
+    assert(type.isNonNullableRef());
     i32 = 0;
     return;
   }
 
   if (type.isRef() && type.getHeapType().isMaybeShared(HeapType::ext)) {
-    assert(type.isNonNullable());
-    i32 = 1;
+    assert(type.isNonNullableRef());
+    new (&gcData) std::shared_ptr<GCData>(
+      std::make_shared<GCData>(Literals{Literal(int32_t{0})}));
+    return;
+  }
+
+  if (type.isRef() && type.getHeapType().isMaybeShared(HeapType::waitqueue)) {
+    assert(type.isNonNullableRef());
     return;
   }
 
@@ -92,6 +101,11 @@ Literal Literal::makeFunc(Name func, Module& wasm) {
   return makeFunc(func, wasm.getFunction(func)->type);
 }
 
+Literal Literal::makeExtern(int32_t payload, Shareability share) {
+  auto ext = HeapTypes::ext.getBasic(share);
+  return Literal(std::make_shared<GCData>(Literals{Literal(payload)}), ext);
+}
+
 Literal::Literal(std::shared_ptr<GCData> gcData, HeapType type)
   : gcData(gcData), type(type,
                          gcData ? NonNullable : Nullable,
@@ -102,6 +116,7 @@ Literal::Literal(std::shared_ptr<GCData> gcData, HeapType type)
   assert((isData() && gcData) ||
          (type.isMaybeShared(HeapType::ext) && gcData) ||
          (type.isMaybeShared(HeapType::string) && gcData) ||
+         (type.isMaybeShared(HeapType::waitqueue) && gcData) ||
          (type.isMaybeShared(HeapType::any) && gcData) ||
          (type.isBottom() && !gcData));
 }
@@ -153,7 +168,7 @@ Literal::Literal(const Literal& other) : type(other.type) {
     return;
   }
   // After handling nulls, only non-nullable Literals remain.
-  assert(!type.isNullable());
+  assert(!type.isNullableRef());
 
   auto heapType = type.getHeapType();
   if (other.isData()) {
@@ -175,17 +190,10 @@ Literal::Literal(const Literal& other) : type(other.type) {
     case HeapType::exn:
       new (&exnData) std::shared_ptr<ExnData>(other.exnData);
       return;
-    case HeapType::ext: {
-      if (other.hasExternPayload()) {
-        i32 = other.i32;
-      } else {
-        // Externalized internal reference.
-        new (&gcData) std::shared_ptr<GCData>(other.gcData);
-      }
-      return;
-    }
+    case HeapType::ext:
     case HeapType::any:
-      // Internalized external reference or string.
+    case HeapType::waitqueue:
+      // Externalized or internalized reference/payload.
       new (&gcData) std::shared_ptr<GCData>(other.gcData);
       return;
     case HeapType::none:
@@ -193,6 +201,7 @@ Literal::Literal(const Literal& other) : type(other.type) {
     case HeapType::nofunc:
     case HeapType::noexn:
     case HeapType::nocont:
+    case HeapType::nowaitqueue:
       WASM_UNREACHABLE("null literals should already have been handled");
     case HeapType::eq:
     case HeapType::func:
@@ -210,12 +219,8 @@ Literal::~Literal() {
   if (type.isBasic()) {
     return;
   }
-  if (type.getHeapType().isMaybeShared(HeapType::ext) && !hasExternPayload()) {
-    // Externalized internal reference.
-    gcData.~shared_ptr();
-    return;
-  }
-  if (isNull() || isData() || type.getHeapType().isMaybeShared(HeapType::any)) {
+  if (isNull() || isData() || type.getHeapType().isMaybeShared(HeapType::any) ||
+      type.getHeapType().isMaybeShared(HeapType::ext)) {
     gcData.~shared_ptr();
   } else if (isFunction()) {
     funcData.~shared_ptr();
@@ -312,11 +317,23 @@ Literal Literal::makeNegOne(Type type) {
   return makeFromInt32(-1, type);
 }
 
-Literal Literal::makeFromMemory(void* p, Type type) {
+Literal Literal::makeFromMemory(const void* p,
+                                Type type,
+                                std::optional<unsigned> byteSize) {
   assert(type.isNumber());
+  auto size = byteSize.value_or(type.getByteSize());
+  assert(size == type.getByteSize() ||
+         (type == Type::i32 && (size == 1 || size == 2)));
   switch (type.getBasic()) {
     case Type::i32: {
-      return Literal(Bits::readLE<int32_t>(p));
+      switch (size) {
+        case 1:
+          return Literal(int32_t(Bits::readLE<int8_t>(p)));
+        case 2:
+          return Literal(int32_t(Bits::readLE<int16_t>(p)));
+        default:
+          return Literal(Bits::readLE<int32_t>(p));
+      }
     }
     case Type::i64: {
       return Literal(Bits::readLE<int64_t>(p));
@@ -369,8 +386,10 @@ std::shared_ptr<FuncData> Literal::getFuncData() const {
 }
 
 std::shared_ptr<GCData> Literal::getGCData() const {
-  assert(isNull() || isData() ||
-         (type.isRef() && type.getHeapType().isMaybeShared(HeapType::ext)));
+  assert(
+    isNull() || isData() ||
+    (type.isRef() && (type.getHeapType().isMaybeShared(HeapType::ext) ||
+                      type.getHeapType().isMaybeShared(HeapType::waitqueue))));
   return gcData;
 }
 
@@ -487,15 +506,14 @@ bool Literal::operator==(const Literal& other) const {
         break;
     }
   } else if (type.isRef()) {
-    assert(type.isRef());
-    if (type.isNull()) {
+    if (type.isBottomRef()) {
       return true;
     }
     if (type.isFunction()) {
       return *funcData == *other.funcData;
     }
     if (type.isString()) {
-      return gcData->values == other.gcData->values;
+      return gcData->getLiterals() == other.gcData->getLiterals();
     }
     if (type.isData()) {
       return gcData == other.gcData;
@@ -506,10 +524,10 @@ bool Literal::operator==(const Literal& other) const {
       return i32 == other.i32;
     }
     if (heapType.isMaybeShared(HeapType::ext)) {
+      if (hasExternPayload() != other.hasExternPayload()) {
+        return false;
+      }
       if (hasExternPayload()) {
-        if (!other.hasExternPayload()) {
-          return false;
-        }
         return getExternPayload() == other.getExternPayload();
       }
       return internalize() == other.internalize();
@@ -522,11 +540,60 @@ bool Literal::operator==(const Literal& other) const {
   WASM_UNREACHABLE("unexpected type");
 }
 
-bool Literal::operator!=(const Literal& other) const {
-  return !(*this == other);
+std::strong_ordering Literal::operator<=>(const Literal& other) const {
+  if (auto cmp = type.getID() <=> other.type.getID(); cmp != 0) {
+    // This is not deterministic between runs, and also FuncData, below. If this
+    // matters some day, we would need to find a stable way to compute it.
+    return cmp;
+  }
+
+  if (type.isBasic()) {
+    switch (type.getBasic()) {
+      case Type::none:
+        return std::strong_ordering::equal;
+      case Type::i32:
+      case Type::f32:
+        return i32 <=> other.i32;
+      case Type::i64:
+      case Type::f64:
+        return i64 <=> other.i64;
+      case Type::v128:
+        return memcmp(v128, other.v128, 16) <=> 0;
+      case Type::unreachable:
+        WASM_UNREACHABLE("invalid literal type");
+    }
+  }
+
+  assert(type.isRef());
+  if (type.isBottomRef()) {
+    // All nulls are equal.
+    return std::strong_ordering::equal;
+  }
+  if (type.isFunction()) {
+    return *funcData <=> *other.funcData;
+  }
+  if (type.isData() || type.isString()) {
+    return gcData <=> other.gcData;
+  }
+  auto heapType = type.getHeapType();
+  assert(heapType.isBasic());
+  if (heapType.isMaybeShared(HeapType::i31)) {
+    return i32 <=> other.i32;
+  }
+  if (heapType.isMaybeShared(HeapType::ext)) {
+    if (auto cmp = hasExternPayload() <=> other.hasExternPayload(); cmp != 0) {
+      return cmp;
+    }
+    if (hasExternPayload()) {
+      return getExternPayload() <=> other.getExternPayload();
+    }
+    return internalize() <=> other.internalize();
+  }
+  assert(heapType.isMaybeShared(HeapType::any));
+  return externalize() <=> other.externalize();
 }
 
-bool Literal::isNaN() {
+bool Literal::isNaN() const {
   if (type == Type::f32 && std::isnan(getf32())) {
     return true;
   }
@@ -537,7 +604,7 @@ bool Literal::isNaN() {
   return false;
 }
 
-bool Literal::isCanonicalNaN() {
+bool Literal::isCanonicalNaN() const {
   if (!isNaN()) {
     return false;
   }
@@ -545,7 +612,7 @@ bool Literal::isCanonicalNaN() {
          (type == Type::f64 && NaNPayload(getf64()) == (1ull << 51));
 }
 
-bool Literal::isArithmeticNaN() {
+bool Literal::isArithmeticNaN() const {
   if (!isNaN()) {
     return false;
   }
@@ -631,195 +698,218 @@ void Literal::printVec128(std::ostream& o, const std::array<uint8_t, 16>& v) {
   o << std::dec;
 }
 
-// Printing literals is mainly for debugging purposes, and they can be of
-// massive size or even infinitely recursive, so abbreviate past some point.
-// We do so by tracking how much we've printed so far, and whether we are the
-// "toplevel" call (the entry point from somewhere else), and we reset the
-// count when we leave the toplevel call.
 namespace {
-struct PrintLimiter {
-  static const size_t PRINT_LIMIT = 100;
-  static thread_local size_t printed;
 
-  bool isTopLevel;
+struct LiteralPrinter {
+  std::ostream& o;
+  // Track seen GCData and ContData objects to avoid re-traversing shared or
+  // cyclic allocations. Use traversal order indices as names.
+  std::unordered_map<void*, size_t> names;
+  DefaultTypeNameGenerator typePrinter;
+  std::unordered_set<HeapType> printedTypes;
 
-  PrintLimiter() : isTopLevel(printed == 0) { printed++; }
+  LiteralPrinter(std::ostream& o) : o(o) {}
 
-  ~PrintLimiter() {
-    if (isTopLevel) {
-      printed = 0;
+  void print(HeapType type) {
+    if (type.isBasic() || printedTypes.insert(type).second) {
+      o << typePrinter(type);
+    } else {
+      o << "(type ";
+      typePrinter.getNames(type).name.print(o) << ')';
     }
   }
 
-  bool stop() { return printed >= PRINT_LIMIT; }
-};
+  std::ostream& print(const Literal& literal) {
+    prepareMinorColor(o);
+    assert(literal.type.isSingle());
+    if (literal.type.isBasic()) {
+      switch (literal.type.getBasic()) {
+        case Type::none:
+          o << "?";
+          break;
+        case Type::i32:
+          o << literal.geti32();
+          break;
+        case Type::i64:
+          o << literal.geti64();
+          break;
+        case Type::f32:
+          literal.printFloat(o, literal.getf32());
+          break;
+        case Type::f64:
+          literal.printDouble(o, literal.getf64());
+          break;
+        case Type::v128:
+          o << "i32x4 ";
+          literal.printVec128(o, literal.getv128());
+          break;
+        case Type::unreachable:
+          WASM_UNREACHABLE("unexpected type");
+      }
+    } else {
+      assert(literal.type.isRef());
+      auto heapType = literal.type.getHeapType();
+      if (heapType.isShared()) {
+        o << "shared ";
+      }
+      if (heapType.isBasic()) {
+        switch (heapType.getBasic(Unshared)) {
+          case HeapType::i31:
+            o << "i31ref(" << literal.geti31() << ")";
+            break;
+          case HeapType::none:
+            o << "nullref";
+            break;
+          case HeapType::noext:
+            o << "nullexternref";
+            break;
+          case HeapType::nofunc:
+            o << "nullfuncref";
+            break;
+          case HeapType::noexn:
+            o << "nullexnref";
+            break;
+          case HeapType::nocont:
+            o << "nullcontref";
+            break;
+          case HeapType::nowaitqueue:
+            o << "nullwaitqueue";
+            break;
+          case HeapType::any: {
+            auto data = literal.getGCData();
+            assert(data->getLiterals().size() == 1);
+            o << "internalized ";
+            print(data->getLiterals()[0]);
+            break;
+          }
+          case HeapType::ext: {
+            if (literal.hasExternPayload()) {
+              // Externref payload
+              o << "externref(" << literal.getExternPayload() << ")";
+            } else {
+              // Externalized internal reference.
+              o << "externalized ";
+              print(literal.internalize());
+            }
+            break;
+          }
+          case HeapType::exn:
+            o << "exnref";
+            break;
+          case HeapType::eq:
+          case HeapType::func:
+          case HeapType::cont:
+          case HeapType::struct_:
+          case HeapType::array:
+            WASM_UNREACHABLE("invalid type");
+          case HeapType::string: {
+            auto data = literal.getGCData();
+            if (!data) {
+              o << "nullstring";
+            } else {
+              o << "string(";
+              // Convert WTF-16 literals to WTF-16 string.
+              std::stringstream wtf16;
+              for (auto c : data->getLiterals()) {
+                auto u = c.getInteger();
+                assert(u < 0x10000);
+                wtf16 << uint8_t(u & 0xFF);
+                wtf16 << uint8_t(u >> 8);
+              }
+              // Escape to ensure we have valid unicode output and to make
+              // unprintable characters visible.
+              String::printEscapedJSON(o, wtf16.view());
+              o << ")";
+            }
+            break;
+          }
+          case HeapType::waitqueue: {
+            o << "waitqueue";
+            break;
+          }
+        }
+      } else if (heapType.isSignature()) {
+        o << "funcref(" << literal.getFunc() << ")";
+      } else if (heapType.isContinuation()) {
+        auto data = literal.getContData();
+        assert(data);
+        auto [it, inserted] = names.try_emplace(data.get(), names.size());
+        if (!inserted) {
+          o << "[ref $" << it->second << ']';
+        } else {
+          o << "cont($" << it->second << ' ' << data->func << ' ';
+          print(data->type);
+          if (data->resumeExpr) {
+            o << " resumeExpr=" << reinterpret_cast<size_t>(data->resumeExpr);
+          }
+          if (!data->resumeInfo.empty()) {
+            o << " |resumeInfo|=" << data->resumeInfo.size();
+          }
+          if (!data->resumeArguments.empty()) {
+            o << " resumeArguments=";
+            print(data->resumeArguments);
+          }
+          o << " executed=" << data->executed << ')';
+        }
+      } else {
+        assert(literal.isData());
+        auto data = literal.getGCData();
+        assert(data);
+        auto [it, inserted] = names.try_emplace(data.get(), names.size());
+        if (!inserted) {
+          o << "[ref $" << it->second << ']';
+        } else {
+          o << "[ref $" << it->second << ' ';
+          print(literal.type.getHeapType());
+          o << ' ';
+          for (size_t i = 0; i < literal.getNumElements(); i++) {
+            if (i > 0) {
+              o << ' ';
+            }
+            print(literal.getElement(i));
+          }
+          if (!data->desc.isNull()) {
+            if (literal.getNumElements() > 0) {
+              o << ", ";
+            }
+            o << "desc=";
+            print(data->desc);
+          }
+          o << ']';
+        }
+      }
+    }
+    restoreNormalColor(o);
+    return o;
+  }
 
-thread_local size_t PrintLimiter::printed = 0;
+  std::ostream& print(const Literals& literals) {
+    if (literals.size() == 1) {
+      return print(literals[0]);
+    }
+
+    o << '(';
+    bool first = true;
+    for (auto& literal : literals) {
+      if (first) {
+        first = false;
+      } else {
+        o << ", ";
+      }
+      print(literal);
+    }
+    return o << ')';
+  }
+};
 
 } // namespace
 
 std::ostream& operator<<(std::ostream& o, Literal literal) {
-  PrintLimiter limiter;
-
-  prepareMinorColor(o);
-  assert(literal.type.isSingle());
-  if (literal.type.isBasic()) {
-    switch (literal.type.getBasic()) {
-      case Type::none:
-        o << "?";
-        break;
-      case Type::i32:
-        o << literal.geti32();
-        break;
-      case Type::i64:
-        o << literal.geti64();
-        break;
-      case Type::f32:
-        literal.printFloat(o, literal.getf32());
-        break;
-      case Type::f64:
-        literal.printDouble(o, literal.getf64());
-        break;
-      case Type::v128:
-        o << "i32x4 ";
-        literal.printVec128(o, literal.getv128());
-        break;
-      case Type::unreachable:
-        WASM_UNREACHABLE("unexpected type");
-    }
-  } else {
-    assert(literal.type.isRef());
-    auto heapType = literal.type.getHeapType();
-    if (heapType.isShared()) {
-      o << "shared ";
-    }
-    if (heapType.isBasic()) {
-      switch (heapType.getBasic(Unshared)) {
-        case HeapType::i31:
-          o << "i31ref(" << literal.geti31() << ")";
-          break;
-        case HeapType::none:
-          o << "nullref";
-          break;
-        case HeapType::noext:
-          o << "nullexternref";
-          break;
-        case HeapType::nofunc:
-          o << "nullfuncref";
-          break;
-        case HeapType::noexn:
-          o << "nullexnref";
-          break;
-        case HeapType::nocont:
-          o << "nullcontref";
-          break;
-        case HeapType::any: {
-          auto data = literal.getGCData();
-          assert(data->values.size() == 1);
-          o << "internalized " << literal.getGCData()->values[0];
-          break;
-        }
-        case HeapType::ext: {
-          if (literal.hasExternPayload()) {
-            // Externref payload
-            o << "externref(" << literal.getExternPayload() << ")";
-          } else {
-            // Externalized internal reference.
-            o << "externalized " << literal.internalize();
-          }
-          break;
-        }
-        case HeapType::exn:
-          o << "exnref";
-          break;
-        case HeapType::eq:
-        case HeapType::func:
-        case HeapType::cont:
-        case HeapType::struct_:
-        case HeapType::array:
-          WASM_UNREACHABLE("invalid type");
-        case HeapType::string: {
-          auto data = literal.getGCData();
-          if (!data) {
-            o << "nullstring";
-          } else {
-            o << "string(";
-            // Convert WTF-16 literals to WTF-16 string.
-            std::stringstream wtf16;
-            for (auto c : data->values) {
-              auto u = c.getInteger();
-              assert(u < 0x10000);
-              wtf16 << uint8_t(u & 0xFF);
-              wtf16 << uint8_t(u >> 8);
-            }
-            // Escape to ensure we have valid unicode output and to make
-            // unprintable characters visible.
-            // TODO: Use wtf16.view() once we have C++20.
-            String::printEscapedJSON(o, wtf16.str());
-            o << ")";
-          }
-          break;
-        }
-      }
-    } else if (heapType.isSignature()) {
-      o << "funcref(" << literal.getFunc() << ")";
-    } else if (heapType.isContinuation()) {
-      auto data = literal.getContData();
-      o << "cont(" << data->func << ' ' << data->type;
-      if (data->resumeExpr) {
-        o << " resumeExpr=" << reinterpret_cast<size_t>(data->resumeExpr);
-      }
-      if (!data->resumeInfo.empty()) {
-        o << " |resumeInfo|=" << data->resumeInfo.size();
-      }
-      if (!data->resumeArguments.empty()) {
-        o << " resumeArguments=" << data->resumeArguments;
-      }
-      o << " executed=" << data->executed << ')';
-    } else {
-      assert(literal.isData());
-      auto data = literal.getGCData();
-      assert(data);
-      o << "[ref " << literal.type.getHeapType() << ' ' << data->values;
-      if (!data->desc.isNull()) {
-        if (!data->values.empty()) {
-          o << ", ";
-        }
-        o << "desc=" << data->desc;
-      }
-      o << ']';
-    }
-  }
-  restoreNormalColor(o);
-  return o;
+  return LiteralPrinter(o).print(literal);
 }
 
 std::ostream& operator<<(std::ostream& o, wasm::Literals literals) {
-  PrintLimiter limiter;
-
-  if (limiter.stop()) {
-    return o << "[..]";
-  }
-
-  if (literals.size() == 1) {
-    return o << literals[0];
-  }
-
-  o << '(';
-  bool first = true;
-  for (auto& literal : literals) {
-    if (limiter.stop()) {
-      o << "[..]";
-      break;
-    }
-    if (first) {
-      first = false;
-    } else {
-      o << ", ";
-    }
-    o << literal;
-  }
-  return o << ')';
+  return LiteralPrinter(o).print(literals);
 }
 
 Literal Literal::countLeadingZeroes() const {
@@ -864,7 +954,7 @@ Literal Literal::extendToUI64() const {
 
 Literal Literal::extendToF64() const {
   assert(type == Type::f32);
-  return Literal(double(getf32()));
+  return standardizeNaN(Literal(static_cast<double>(getf32())));
 }
 
 Literal Literal::extendS8() const {
@@ -1164,7 +1254,7 @@ Literal Literal::sqrt() const {
 Literal Literal::demote() const {
   auto f64 = getf64();
   if (std::isnan(f64)) {
-    return Literal(float(f64));
+    return standardizeNaN(Literal(static_cast<float>(f64)));
   }
   if (std::isinf(f64)) {
     return Literal(float(f64));
@@ -1483,8 +1573,8 @@ Literal Literal::shl(const Literal& other) const {
       return Literal(uint32_t(i32)
                      << Bits::getEffectiveShifts(other.i32, Type::i32));
     case Type::i64:
-      return Literal(uint64_t(i64)
-                     << Bits::getEffectiveShifts(other.i64, Type::i64));
+      return Literal(uint64_t(i64) << Bits::getEffectiveShifts(
+                       other.getInteger(), Type::i64));
     default:
       WASM_UNREACHABLE("unexpected type");
   }
@@ -1495,7 +1585,8 @@ Literal Literal::shrS(const Literal& other) const {
     case Type::i32:
       return Literal(i32 >> Bits::getEffectiveShifts(other.i32, Type::i32));
     case Type::i64:
-      return Literal(i64 >> Bits::getEffectiveShifts(other.i64, Type::i64));
+      return Literal(i64 >>
+                     Bits::getEffectiveShifts(other.getInteger(), Type::i64));
     default:
       WASM_UNREACHABLE("unexpected type");
   }
@@ -1508,7 +1599,7 @@ Literal Literal::shrU(const Literal& other) const {
                      Bits::getEffectiveShifts(other.i32, Type::i32));
     case Type::i64:
       return Literal(uint64_t(i64) >>
-                     Bits::getEffectiveShifts(other.i64, Type::i64));
+                     Bits::getEffectiveShifts(other.getInteger(), Type::i64));
     default:
       WASM_UNREACHABLE("unexpected type");
   }
@@ -1537,37 +1628,53 @@ Literal Literal::rotR(const Literal& other) const {
 }
 
 Literal Literal::eq(const Literal& other) const {
-  switch (type.getBasic()) {
-    case Type::i32:
-      return Literal(i32 == other.i32);
-    case Type::i64:
-      return Literal(i64 == other.i64);
-    case Type::f32:
-      return Literal(getf32() == other.getf32());
-    case Type::f64:
-      return Literal(getf64() == other.getf64());
-    case Type::v128:
-    case Type::none:
-    case Type::unreachable:
-      WASM_UNREACHABLE("unexpected type");
+  if (type != other.type) {
+    return Literal(int32_t(0));
+  }
+  if (type.isBasic()) {
+    switch (type.getBasic()) {
+      case Type::i32:
+        return Literal(i32 == other.i32);
+      case Type::i64:
+        return Literal(i64 == other.i64);
+      case Type::f32:
+        return Literal(getf32() == other.getf32());
+      case Type::f64:
+        return Literal(getf64() == other.getf64());
+      case Type::v128:
+      case Type::none:
+      case Type::unreachable:
+        WASM_UNREACHABLE("unexpected type");
+    }
+  }
+  if (type.isRef()) {
+    return Literal(int32_t(*this == other));
   }
   WASM_UNREACHABLE("unexpected type");
 }
 
 Literal Literal::ne(const Literal& other) const {
-  switch (type.getBasic()) {
-    case Type::i32:
-      return Literal(i32 != other.i32);
-    case Type::i64:
-      return Literal(i64 != other.i64);
-    case Type::f32:
-      return Literal(getf32() != other.getf32());
-    case Type::f64:
-      return Literal(getf64() != other.getf64());
-    case Type::v128:
-    case Type::none:
-    case Type::unreachable:
-      WASM_UNREACHABLE("unexpected type");
+  if (type != other.type) {
+    return Literal(int32_t(1));
+  }
+  if (type.isBasic()) {
+    switch (type.getBasic()) {
+      case Type::i32:
+        return Literal(i32 != other.i32);
+      case Type::i64:
+        return Literal(i64 != other.i64);
+      case Type::f32:
+        return Literal(getf32() != other.getf32());
+      case Type::f64:
+        return Literal(getf64() != other.getf64());
+      case Type::v128:
+      case Type::none:
+      case Type::unreachable:
+        WASM_UNREACHABLE("unexpected type");
+    }
+  }
+  if (type.isRef()) {
+    return Literal(int32_t(*this != other));
   }
   WASM_UNREACHABLE("unexpected type");
 }
@@ -2786,7 +2893,8 @@ template<LaneOrder Side> Literal extendF32(const Literal& vec) {
   LaneArray<2> result;
   for (size_t i = 0; i < 2; ++i) {
     size_t idx = (Side == LaneOrder::Low) ? i : i + 2;
-    result[i] = Literal((double)lanes[idx].getf32());
+    result[i] = Literal::standardizeNaN(
+      Literal(static_cast<double>(lanes[idx].getf32())));
   }
   return Literal(result);
 }
@@ -2912,6 +3020,30 @@ Literal Literal::truncSatZeroUToI32x4() const {
 Literal Literal::demoteZeroToF32x4() const {
   return unary_zero<4, &Literal::getLanesF64x2, &Literal::demote>(*this);
 }
+Literal Literal::demoteZeroF32x4ToF16x8() const {
+  auto lanes = getLanesF32x4();
+  LaneArray<8> result;
+  for (size_t i = 0; i < 4; ++i) {
+    result[i] = Literal(fp16_ieee_from_fp32_value(lanes[i].getf32()));
+  }
+  for (size_t i = 4; i < 8; ++i) {
+    result[i] = Literal(int32_t{0});
+  }
+  return Literal(result);
+}
+
+Literal Literal::demoteZeroF64x2ToF16x8() const {
+  auto lanes = getLanesF64x2();
+  LaneArray<8> result;
+  for (size_t i = 0; i < 2; ++i) {
+    result[i] = Literal(fp16_ieee_from_fp32_value(lanes[i].demote().getf32()));
+  }
+  for (size_t i = 2; i < 8; ++i) {
+    result[i] = Literal(int32_t{0});
+  }
+  return Literal(result);
+}
+
 Literal Literal::promoteLowToF64x2() const {
   return extendF32<LaneOrder::Low>(*this);
 }
@@ -2996,8 +3128,8 @@ Literal Literal::externalize() const {
   }
   if (heapType.isMaybeShared(HeapType::any)) {
     // This is an internalized externref or string; just unwrap it.
-    assert(gcData->values.size() == 1);
-    return gcData->values[0];
+    assert(gcData->getLiterals().size() == 1);
+    return gcData->getLiterals()[0];
   }
   // This is an internal reference. Wrap it.
   auto ext = HeapTypes::ext.getBasic(heapType.getShared());
@@ -3018,8 +3150,8 @@ Literal Literal::internalize() const {
     return Literal(std::make_shared<GCData>(Literals{*this}), any);
   }
   // This is an externalized internal reference; just unwrap it.
-  assert(gcData->values.size() == 1);
-  return gcData->values[0];
+  assert(gcData->getLiterals().size() == 1);
+  return gcData->getLiterals()[0];
 }
 
 Literal Literal::unwrap() const {
@@ -3042,7 +3174,7 @@ Literal Literal::getJSPrototype() const {
   assert(type.isRef());
   if (auto desc = type.getHeapType().getDescriptorType();
       desc && JSUtils::hasPossibleJSPrototypeField(*desc)) {
-    auto proto = gcData->desc.getGCData()->values[0].unwrap();
+    auto proto = gcData->desc.getGCData()->getLiterals()[0].unwrap();
     // Strings and numbers are not valid prototypes, so they appear as null.
     // Externref nulls are also converted to nullref.
     auto protoType = proto.type.getHeapType();
@@ -3053,6 +3185,81 @@ Literal Literal::getJSPrototype() const {
     return proto;
   }
   return Literal::makeNull(HeapType::none);
+}
+
+size_t Literal::getNumElements() const {
+  assert(isData());
+  if (gcData->isRawBytes()) {
+    auto field = type.getHeapType().getArray().element;
+    return gcData->getRawBytes().size() / field.getByteSize();
+  }
+  return gcData->getLiterals().size();
+}
+
+namespace {
+
+void writeField(void* dest, const Field& field, Literal value) {
+  if (field.isPacked()) {
+    assert(field.type == Type::i32);
+    int32_t c = value.geti32();
+    if (field.packedType == Field::i8) {
+      Bits::writeLE<int8_t>(static_cast<int8_t>(c), dest);
+    } else if (field.packedType == Field::i16) {
+      Bits::writeLE<int16_t>(static_cast<int16_t>(c), dest);
+    } else {
+      WASM_UNREACHABLE("invalid packed type");
+    }
+    return;
+  }
+
+  uint8_t buf[16];
+  assert(field.getByteSize() <= sizeof(buf));
+  value.getBits(buf);
+  memcpy(dest, buf, field.getByteSize());
+}
+
+Literal readField(const void* src, const Field& field, bool signed_) {
+  if (field.isPacked()) {
+    assert(field.type == Type::i32);
+    if (field.packedType == Field::i8) {
+      int8_t val = Bits::readLE<int8_t>(src);
+      return Literal(signed_ ? int32_t(val)
+                             : int32_t(static_cast<uint8_t>(val)));
+    } else if (field.packedType == Field::i16) {
+      int16_t val = Bits::readLE<int16_t>(src);
+      return Literal(signed_ ? int32_t(val)
+                             : int32_t(static_cast<uint16_t>(val)));
+    } else {
+      WASM_UNREACHABLE("invalid packed type");
+    }
+  }
+
+  return Literal::makeFromMemory(src, field.type);
+}
+
+} // anonymous namespace
+
+Literal Literal::getElement(size_t index, bool signed_) const {
+  assert(isData());
+  if (gcData->isRawBytes()) {
+    auto field = type.getHeapType().getArray().element;
+    size_t elemSize = field.getByteSize();
+    assert((index + 1) * elemSize <= gcData->getRawBytes().size());
+    return readField(&gcData->getRawBytes()[index * elemSize], field, signed_);
+  }
+  return gcData->getLiterals()[index];
+}
+
+void Literal::setElement(size_t index, Literal value) {
+  assert(isData());
+  if (gcData->isRawBytes()) {
+    auto field = type.getHeapType().getArray().element;
+    size_t elemSize = field.getByteSize();
+    assert((index + 1) * elemSize <= gcData->getRawBytes().size());
+    writeField(&gcData->getRawBytes()[index * elemSize], field, value);
+    return;
+  }
+  gcData->getLiterals()[index] = value;
 }
 
 } // namespace wasm
