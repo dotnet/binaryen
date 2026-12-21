@@ -86,7 +86,7 @@ extends:
               displayName: 'Clean up working directory'
 
             - bash: |
-                ./build.sh --ci --restore --build --pack $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) $(ClangTargetArg) $(ClangBinDirArg) /p:RestoreUsingNuGetTargets=false
+                ./build.sh --ci --restore --build --pack $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) $(ClangTargetArg) $(ClangBinDirArg)
               displayName: 'Build and package'
               env:
                 ROOTFS_DIR: $(rootfs)
@@ -119,7 +119,7 @@ extends:
               displayName: 'Clean up working directory'
 
             - bash: |
-                ./build.sh --ci --restore --build --pack $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) $(ClangTargetArg) $(ClangBinDirArg) /p:RestoreUsingNuGetTargets=false
+                ./build.sh --ci --restore --build --pack $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) $(ClangTargetArg) $(ClangBinDirArg)
               displayName: 'Build and package'
               env:
                 ROOTFS_DIR: $(rootfs)
@@ -152,7 +152,7 @@ extends:
               displayName: 'Clean up working directory'
 
             - bash: |
-                ./build.sh --ci --restore --build --pack $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) /p:OutputRid=linux-musl-$(assetManifestPlatform) $(ClangTargetArg) $(ClangBinDirArg) /p:RestoreUsingNuGetTargets=false
+                ./build.sh --ci --restore --build --pack $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) /p:OutputRid=linux-musl-$(assetManifestPlatform) $(ClangTargetArg) $(ClangBinDirArg)
               displayName: 'Build and package'
               env:
                 ROOTFS_DIR: $(rootfs)
@@ -185,7 +185,7 @@ extends:
               displayName: 'Clean up working directory'
 
             - bash: |
-                ./build.sh --ci --restore --build --pack $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) /p:OutputRid=linux-musl-$(assetManifestPlatform) $(ClangTargetArg) $(ClangBinDirArg) /p:RestoreUsingNuGetTargets=false
+                ./build.sh --ci --restore --build --pack $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) /p:OutputRid=linux-musl-$(assetManifestPlatform) $(ClangTargetArg) $(ClangBinDirArg)
               displayName: 'Build and package'
               env:
                 ROOTFS_DIR: $(rootfs)
@@ -214,7 +214,7 @@ extends:
               displayName: 'Clean up working directory'
 
             - bash: |
-                ./build.sh --ci --restore --build --pack $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) /p:RestoreUsingNuGetTargets=false
+                ./build.sh --ci --restore --build --pack $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs)
               displayName: 'Build and package'
 
             - bash:
@@ -241,7 +241,7 @@ extends:
               displayName: 'Clean up working directory'
 
             - bash: |
-                ./build.sh --ci --restore --build --pack $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) /p:RestoreUsingNuGetTargets=false
+                ./build.sh --ci --restore --build --pack $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs)
               displayName: 'Build and package'
 
             - bash:
@@ -267,7 +267,7 @@ extends:
                 git reset --hard HEAD
               displayName: 'Clean up working directory'
 
-            - powershell: eng\build.ps1 -ci -restore -build -pack $(archflag) -configuration $(_BuildConfig) $(_InternalBuildArgs) /p:RestoreUsingNuGetTargets=false
+            - powershell: eng\build.ps1 -ci -restore -build -pack $(archflag) -configuration $(_BuildConfig) $(_InternalBuildArgs)
               displayName: 'Build and package'
 
             - powershell: eng\common\build.ps1 -ci -restore -publish -configuration $(_BuildConfig) $(_InternalBuildArgs) /p:AssetManifestOS=$(_BuildConfig)-$(assetManifestOS) /p:PlatformName=$(assetManifestPlatform) -projects $(Build.SourcesDirectory)\binaryen.proj
@@ -292,7 +292,7 @@ extends:
                 git reset --hard HEAD
               displayName: 'Clean up working directory'
 
-            - powershell: eng\build.ps1 -ci -restore -build -pack $(archflag) -configuration $(_BuildConfig) $(_InternalBuildArgs) /p:RestoreUsingNuGetTargets=false
+            - powershell: eng\build.ps1 -ci -restore -build -pack $(archflag) -configuration $(_BuildConfig) $(_InternalBuildArgs)
               displayName: 'Build and package'
 
             - powershell: eng\common\build.ps1 -ci -restore -publish -configuration $(_BuildConfig) $(_InternalBuildArgs) /p:AssetManifestOS=$(_BuildConfig)-$(assetManifestOS) /p:PlatformName=$(assetManifestPlatform) -projects $(Build.SourcesDirectory)\binaryen.proj
