@@ -23,6 +23,7 @@ stages:
     parameters:
       enablePublishBuildArtifacts: true
       enablePublishBuildAssets: true
+      publishingVersion: 4
       jobs:
 
       ############ LINUX BUILD ############
