@@ -78,7 +78,7 @@ struct MetaDCEGraph {
       // to be kept alive.
       module = ENV;
     }
-    return std::string(module.str) + " (*) " + std::string(base.str);
+    return std::string(module.view()) + " (*) " + std::string(base.view());
   }
 
   ImportId getImportId(ModuleItemKind kind, Name name) {
@@ -416,8 +416,6 @@ public:
 //
 
 int main(int argc, const char* argv[]) {
-  Name entry;
-  std::vector<std::string> passes;
   bool emitBinary = true;
   bool debugInfo = false;
   std::string graphFile;
@@ -666,7 +664,7 @@ int main(int argc, const char* argv[]) {
       writer.setSourceMapFilename(outputSourceMapFilename);
       writer.setSourceMapUrl(outputSourceMapUrl);
     }
-    writer.write(wasm, options.extra["output"]);
+    options.write(writer, wasm, options.extra["output"]);
   }
 
   // Print out everything that we found is removable, the outside might use that

@@ -7,7 +7,7 @@
                 "type": "git",
                 "git": {
                     "repositoryUrl": "https://github.com/WebAssembly/binaryen",
-                    "commitHash": "54f9f7afa703ade4a34aa3291abbe237bb0cd8a4"
+                    "commitHash": "9db90750b6795d4bd6bac7ba15054634f5c17ffd"
                 }
             },
             "developmentDependency": false

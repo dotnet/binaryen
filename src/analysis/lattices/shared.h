@@ -121,9 +121,7 @@ template<Lattice L> struct SharedPath {
 // Deduction guide.
 template<typename L> SharedPath(L&&) -> SharedPath<L>;
 
-#if __cplusplus >= 202002L
 static_assert(Lattice<SharedPath<Bool>>);
-#endif // __cplusplus >= 202002L
 
 } // namespace wasm::analysis
 

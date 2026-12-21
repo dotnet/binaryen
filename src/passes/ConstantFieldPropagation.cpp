@@ -54,6 +54,7 @@
 #include <unordered_set>
 
 #include "ir/bits.h"
+#include "ir/eh-utils.h"
 #include "ir/gc-type-utils.h"
 #include "ir/possible-constant.h"
 #include "ir/struct-utils.h"
@@ -265,7 +266,8 @@ struct FunctionOptimizer : public WalkerPass<PostWalker<FunctionOptimizer>> {
       return;
     }
 
-    if (order && *order != MemoryOrder::Unordered) {
+    if (order && *order != MemoryOrder::Unordered && heapType.isShared() &&
+        heapType.getStruct().fields[index].mutable_ == Mutable) {
       // The analysis we're basing the optimization on is not precise enough to
       // rule out the field being used to synchronize between a write of the
       // constant value and a subsequent read on another thread. This
@@ -447,6 +449,9 @@ struct FunctionOptimizer : public WalkerPass<PostWalker<FunctionOptimizer>> {
       makeExpression(values[1 - testIndex].constant, refHeapType, curr)));
 
     changed = true;
+    // Placing `ref` into the select condition (the third child) moves any
+    // enclosed `pop` out of the catch body's first-descendant line.
+    needEHFixups = true;
   }
 
   void doWalkFunction(Function* func) {
@@ -457,6 +462,9 @@ struct FunctionOptimizer : public WalkerPass<PostWalker<FunctionOptimizer>> {
     if (changed) {
       ReFinalize().walkFunctionInModule(func, getModule());
     }
+    if (needEHFixups) {
+      EHUtils::handleBlockNestedPops(func, *getModule());
+    }
   }
 
 private:
@@ -466,6 +474,7 @@ private:
   const bool refTest;
 
   bool changed = false;
+  bool needEHFixups = false;
 };
 
 struct PCVScanner
@@ -542,7 +551,7 @@ struct ConstantFieldPropagation : public Pass {
       return;
     }
 
-    if (!getPassOptions().closedWorld) {
+    if (getPassOptions().worldMode == WorldMode::Open) {
       Fatal() << "CFP requires --closed-world";
     }
 

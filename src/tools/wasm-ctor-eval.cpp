@@ -59,7 +59,7 @@ bool isNullableAndMutable(Expression* ref, Index fieldIndex) {
   // Find the field for the given reference, and check its properties.
   auto field = GCTypeUtils::getField(ref->type, fieldIndex);
   assert(field);
-  return field->type.isNullable() && field->mutable_ == Mutable;
+  return field->type.isNullableRef() && field->mutable_ == Mutable;
 }
 
 // The prefix for a recommendation, so it is aligned properly with the rest of
@@ -101,66 +101,37 @@ private:
   mutable std::unordered_map<ImportNames, Tag> importedTags;
 };
 
+// A sparse RuntimeTable used during ctor-eval. Unlike RealRuntimeTable, this
+// avoids eagerly allocating large tables and reports out-of-bounds accesses or
+// post-initialization writes via FailToEvalException instead of printing and
+// throwing TrapException.
 class EvallingRuntimeTable : public RuntimeTable {
 public:
-  // TODO: putting EvallingModuleRunner into its own header would allow us to
-  // take an EvallingModuleRunner as input here instead of passing functions.
-  EvallingRuntimeTable(Table table,
+  EvallingRuntimeTable(Literal initial,
+                       Table table,
                        const bool& instanceInitialized,
-                       const Module& wasm,
-                       std::function<Literal(Name, Type)> makeFuncData)
-    : RuntimeTable(table), instanceInitialized(instanceInitialized), wasm(wasm),
-      makeFuncData(std::move(makeFuncData)) {}
+                       const bool& inStart)
+    : RuntimeTable(table), initial(initial),
+      instanceInitialized(instanceInitialized), inStart(inStart) {}
 
   void set(Address i, Literal l) override {
-    if (instanceInitialized) {
+    if (instanceInitialized || inStart) {
       throw FailToEvalException("tableStore after init: TODO");
     }
+    if (i >= size()) {
+      throw FailToEvalException("trap: out of bounds table access");
+    }
+    entries.insert_or_assign(i.addr, l);
   }
 
   Literal get(Address index) const override {
-    // Look through the segments and find the value. Segments can overlap,
-    // so we want the last one.
-    Expression* value = nullptr;
-    for (auto& segment : wasm.elementSegments) {
-      if (segment->table != tableDefinition.name) {
-        continue;
-      }
-
-      Index start;
-      // look for the index in this segment. if it has a constant offset, we
-      // look in the proper range. if it instead gets a global, we rely on the
-      // fact that when not dynamically linking then the table is loaded at
-      // offset 0.
-      // TODO: This is an Emscripten-specific assumption. We can add an
-      // Emscripten-only mode and only make the assumption in that case.
-      if (auto* c = segment->offset->dynCast<Const>()) {
-        start = c->value.getInteger();
-      } else if (segment->offset->is<GlobalGet>()) {
-        start = 0;
-      } else {
-        // TODO: Handle extended consts.
-        // wasm spec only allows const and global.get there
-        WASM_UNREACHABLE("invalid expr type");
-      }
-      auto end = start + segment->data.size();
-      if (start <= index && index < end) {
-        value = segment->data[index - start];
-      }
+    if (index >= size()) {
+      throw FailToEvalException("trap: out of bounds table access");
     }
-
-    if (!value) {
-      // No segment had a value for this.
-      // TODO: Handle non-function tables.
-      return Literal::makeNull(HeapTypes::func);
+    if (auto it = entries.find(index.addr); it != entries.end()) {
+      return it->second;
     }
-    if (!Properties::isConstantExpression(value)) {
-      throw FailToEvalException("tableLoad of non-literal");
-    }
-    if (auto* r = value->dynCast<RefFunc>()) {
-      return makeFuncData(r->func, r->type);
-    }
-    return Properties::getLiteral(value);
+    return initial;
   }
 
   [[nodiscard]] virtual std::optional<Address> grow(Address delta,
@@ -174,9 +145,10 @@ public:
   }
 
 private:
+  Literal initial;
   const bool& instanceInitialized;
-  const Module& wasm;
-  const std::function<Literal(Name, Type)> makeFuncData;
+  const bool& inStart;
+  std::unordered_map<uint64_t, Literal> entries;
 };
 
 class EvallingModuleRunner : public ModuleRunnerBase<EvallingModuleRunner> {
@@ -191,14 +163,9 @@ public:
         externalInterface,
         std::make_shared<EvallingImportResolver>(),
         linkedInstances_,
-        // TODO: Only use EvallingRuntimeTable for table imports. We can use
-        // RealRuntimeTable for non-imported tables.
         [this, &instanceInitialized](Literal initial, Table table) {
           return std::make_unique<EvallingRuntimeTable>(
-            table,
-            instanceInitialized,
-            this->wasm,
-            [this](Name name, Type type) { return makeFuncData(name, type); });
+            initial, table, instanceInitialized, inStart);
         }) {}
 
   Flow visitGlobalGet(GlobalGet* curr) {
@@ -224,6 +191,16 @@ public:
     // We support tableLoad, below, so that call_indirect works (it calls it
     // internally), but we want to disable table.get for now.
     throw FailToEvalException("TODO: table.get");
+  }
+
+  Flow visitTableSet(TableSet* curr) {
+    // When changes occur to the table, give up.
+    throw FailToEvalException("TODO: table.set");
+  }
+
+  Flow visitTableGrow(TableGrow* curr) {
+    // When changes occur to the table, give up.
+    throw FailToEvalException("TODO: table.grow");
   }
 
   bool allowContNew = true;
@@ -288,6 +265,9 @@ std::unique_ptr<Module> buildEnvModule(Module& wasm) {
 // that there are not arguments passed to main, etc.
 static bool ignoreExternalInput = false;
 
+// Whether to emit informative logging to stdout about the eval process.
+static bool quiet = false;
+
 struct CtorEvalExternalInterface : EvallingModuleRunner::ExternalInterface {
   Module* wasm;
   EvallingModuleRunner* instance;
@@ -312,10 +292,21 @@ struct CtorEvalExternalInterface : EvallingModuleRunner::ExternalInterface {
     linkedInstances.swap(linkedInstances_);
   }
 
+  bool firstApplication = true;
+
   // Called when we want to apply the current state of execution to the Module.
   // Until this is called the Module is never changed.
   void applyToModule() {
-    clearApplyState();
+    if (firstApplication) {
+      // The first time we apply things to the module, we can remove the start
+      // function: we evalled it successfully, if we got to here (and we must
+      // not execute it again later, which would mean it runs twice). We do not
+      // do this after the first application because we start to build up a new
+      // start function with the things we need, unrelated to the original one
+      // (see addStartFixup).
+      wasm->start = Name();
+      firstApplication = false;
+    }
 
     // If nothing was ever written to memories then there is nothing to update.
     if (!memories.empty()) {
@@ -516,12 +507,12 @@ private:
     return Bits::readLE<T>(getMemory(address, memoryName, sizeof(T)));
   }
 
+public:
   // Clear the state of the operation of applying the interpreter's runtime
-  // information into the module.
-  //
-  // This happens each time we apply contents to the module, which is basically
-  // once per ctor function, but can be more fine-grained also if we execute a
-  // line at a time.
+  // information into the module. This must be done before we start to serialize
+  // content (as the serialization uses this state - defining globals must be
+  // set and are latter used, etc.). After this, serialization can happen, and
+  // after that, a call to applyToModule() can be done.
   void clearApplyState() {
     // The process of allocating "defining globals" begins here, from scratch
     // each time (things live before may no longer be).
@@ -533,6 +524,7 @@ private:
     clearStartBlock();
   }
 
+private:
   void applyMemoryToModule() {
     // Memory must have already been flattened into the standard form: one
     // segment at offset 0, or none.
@@ -887,7 +879,6 @@ public:
     } else {
       // This is the first usage of this data. Generate a struct.new /
       // array.new for it.
-      auto& values = data->values;
       std::vector<Expression*> args;
 
       // The initial values for this allocation may themselves be GC
@@ -909,8 +900,8 @@ public:
         definingGlobals[data] = DefiningGlobalInfo{definingGlobalName, type};
       }
 
-      for (auto& value : values) {
-        auto* serialized = getSerialization(value);
+      for (size_t i = 0; i < value.getNumElements(); i++) {
+        auto* serialized = getSerialization(value.getElement(i));
         if (!serialized) {
           return nullptr;
         }
@@ -1048,9 +1039,6 @@ public:
     }
   }
 };
-
-// Whether to emit informative logging to stdout about the eval process.
-static bool quiet = false;
 
 // The outcome of evalling a ctor is one of three states:
 //
@@ -1190,28 +1178,35 @@ start_eval:
         break;
       }
 
+      // We are about to serialize content (the code paths below call
+      // getSerialization). Clear the state.
+      interface.clearApplyState();
+
       if (flow.breakTo == RETURN_CALL_FLOW) {
         // The return-called function is stored in the last value.
-        func = wasm.getFunction(flow.values.back().getFunc());
+        auto* nextFunc = wasm.getFunction(flow.values.back().getFunc());
         flow.values.pop_back();
-        params = std::move(flow.values);
+        auto nextParams = std::move(flow.values);
 
         // Serialize the arguments for the new function and save the module
         // state in case we fail to eval the new function.
-        localExprs.clear();
-        for (auto& param : params) {
+        std::vector<Expression*> nextLocalExprs;
+        for (auto& param : nextParams) {
           auto* serialized = interface.getSerialization(param);
           if (!serialized) {
             break;
           }
-          localExprs.push_back(serialized);
+          nextLocalExprs.push_back(serialized);
         }
-        if (localExprs.size() < params.size()) {
+        if (nextLocalExprs.size() < nextParams.size()) {
           if (!quiet) {
             std::cout << "  ...stopping due to non-serializable param\n";
           }
           break;
         }
+        func = nextFunc;
+        params = std::move(nextParams);
+        localExprs = std::move(nextLocalExprs);
         interface.applyToModule();
         goto start_eval;
       }
@@ -1228,20 +1223,26 @@ start_eval:
       // of them, and leave it to the optimizer to remove redundant or
       // unnecessary operations. We just recompute the entire local
       // serialization sets from scratch each time here, for all locals.
-      localExprs.clear();
+      //
+      // Serialize into a new vector first and only update |localExprs| once
+      // all locals succeed: if serialization fails partway through, we must
+      // preserve the previous |localExprs|.
+      std::vector<Expression*> nextLocalExprs;
+      nextLocalExprs.reserve(func->getNumLocals());
       for (Index i = 0; i < func->getNumLocals(); i++) {
         auto* serialized = interface.getSerialization(scope.locals[i]);
         if (!serialized) {
           break;
         }
-        localExprs.push_back(serialized);
+        nextLocalExprs.push_back(serialized);
       }
-      if (localExprs.size() < func->getNumLocals()) {
+      if (nextLocalExprs.size() < func->getNumLocals()) {
         if (!quiet) {
           std::cout << "  ...stopping due to non-serializable local\n";
         }
         break;
       }
+      localExprs = std::move(nextLocalExprs);
       interface.applyToModule();
       successes++;
 
@@ -1301,17 +1302,21 @@ start_eval:
       auto* copyBody =
         builder.blockify(ExpressionManipulator::copy(func->body, wasm));
 
-      // Remove the items we've evalled.
-      for (Index i = 0; i < successes; i++) {
-        copyBody->list[i] = builder.makeNop();
-      }
-
-      // Put the local sets at the front of the function body.
-      auto* setsBlock = builder.makeBlock();
+      // Replace the items we've evalled with the local sets at the front of the
+      // function body. Skip uninitialized non-nullable locals, whose default
+      // null value in the interpreter is not a valid subtype of the local's
+      // type.
+      std::vector<Expression*> newList;
+      newList.reserve(localExprs.size() + copyBody->list.size() - successes);
       for (Index i = 0; i < localExprs.size(); ++i) {
-        setsBlock->list.push_back(builder.makeLocalSet(i, localExprs[i]));
+        if (Type::isSubType(localExprs[i]->type, func->getLocalType(i))) {
+          newList.push_back(builder.makeLocalSet(i, localExprs[i]));
+        }
       }
-      copyBody = builder.makeSequence(setsBlock, copyBody, copyBody->type);
+      newList.insert(newList.end(),
+                     copyBody->list.begin() + successes,
+                     copyBody->list.end());
+      copyBody->list.set(newList);
 
       // We may have return-called into a function with different parameter
       // types, but we ultimately need to export a function with the original
@@ -1469,10 +1474,15 @@ void evalCtors(Module& wasm,
       }
     }
   } catch (FailToEvalException& fail) {
-    // that's it, we failed to even create the instance
+    // That's it, we failed to even create the instance.
     if (!quiet) {
       std::cout << "  ...stopping since could not create module instance: "
                 << fail.why << "\n";
+    }
+  } catch (NonconstantException& fail) {
+    // We can also fail during start due to a non-constant operation.
+    if (!quiet) {
+      std::cout << "  ...stopping since non-constant in start\n";
     }
   } catch (TopologicalSort::CycleException e) {
     // We use a topological sort for GC globals. If there is a non-breakable
@@ -1509,8 +1519,6 @@ static bool canEval(Module& wasm) {
 //
 
 int main(int argc, const char* argv[]) {
-  Name entry;
-  std::vector<std::string> passes;
   bool emitBinary = true;
   bool debugInfo = false;
   String::Split ctors;
@@ -1643,7 +1651,7 @@ int main(int argc, const char* argv[]) {
     ModuleWriter writer(options.passOptions);
     writer.setBinary(emitBinary);
     writer.setDebugInfo(debugInfo);
-    writer.write(wasm, options.extra["output"]);
+    options.write(writer, wasm, options.extra["output"]);
   }
 
   flush_and_quick_exit(0);

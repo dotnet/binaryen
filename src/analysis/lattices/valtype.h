@@ -73,9 +73,7 @@ struct ValType {
   }
 };
 
-#if __cplusplus >= 202002L
 static_assert(FullLattice<ValType>);
-#endif
 
 } // namespace wasm::analysis
 

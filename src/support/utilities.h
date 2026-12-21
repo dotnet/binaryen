@@ -20,14 +20,13 @@
 #include "compiler-support.h"
 
 #include <cassert>
-#include <cstdint>
 #include <cstring>
-#include <iostream>
-#include <memory>
 #include <sstream>
 #include <type_traits>
 
-#include "support/bits.h"
+#ifdef __LLVM_INSTR_PROFILE_GENERATE
+extern "C" int __llvm_profile_write_file();
+#endif
 
 namespace wasm {
 
@@ -52,6 +51,18 @@ class Fatal {
 private:
   std::stringstream buffer;
 
+#ifndef THROW_ON_FATAL
+#ifdef __LLVM_INSTR_PROFILE_GENERATE
+  // Pass the caller's profile flush function because shared-library builds link
+  // separate hidden copies of the profile runtime into the library and each
+  // executable.
+  [[noreturn]] static void exit(const std::string& msg,
+                                int (*flushCallerProfile)());
+#else
+  [[noreturn]] static void exit(const std::string& msg);
+#endif
+#endif
+
 public:
   Fatal() { buffer << "Fatal: "; }
   template<typename T> Fatal& operator<<(T&& arg) {
@@ -60,11 +71,11 @@ public:
   }
 #ifndef THROW_ON_FATAL
   [[noreturn]] ~Fatal() {
-    std::cerr << buffer.str() << std::endl;
-    // Use _Exit here to avoid calling static destructors. This avoids deadlocks
-    // in (for example) the thread worker pool, where workers hold a lock while
-    // performing their work.
-    _Exit(EXIT_FAILURE);
+#ifdef __LLVM_INSTR_PROFILE_GENERATE
+    exit(buffer.str(), __llvm_profile_write_file);
+#else
+    exit(buffer.str());
+#endif
   }
 #else
   // This variation is a best-effort attempt to make fatal errors recoverable
@@ -88,11 +99,30 @@ public:
 // undefined.
 #ifndef NDEBUG
 #define WASM_UNREACHABLE(msg) wasm::handle_unreachable(msg, __FILE__, __LINE__)
-#elif defined(WASM_BUILTIN_UNREACHABLE)
-#define WASM_UNREACHABLE(msg) WASM_BUILTIN_UNREACHABLE
 #else
-#define WASM_UNREACHABLE(msg) wasm::handle_unreachable()
+#define WASM_UNREACHABLE(msg) WASM_BUILTIN_UNREACHABLE
 #endif
+
+// Helper to create an invocable with an overloaded operator(), for use with
+// std::visit e.g.
+// std::visit(
+//   overloaded{
+//     [](const A& a) { ... },
+//     [](const B& b) { ... }},
+//   variant)
+template<typename... Ts> struct overloaded : Ts... {
+  using Ts::operator()...;
+};
+
+template<typename... Ts> overloaded(Ts...) -> overloaded<Ts...>;
+
+// Lookup a value from `map` and return a pointer to the underlying value
+// or nullptr if not present. Returns a const pointer if `map` is const and
+// non-const otherwise
+auto* find_or_null(auto& map, const auto& key) {
+  auto it = map.find(key);
+  return it != map.end() ? &it->second : nullptr;
+}
 
 } // namespace wasm
 

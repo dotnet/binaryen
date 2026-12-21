@@ -87,7 +87,7 @@ struct AbstractTypeRefining : public Pass {
       return;
     }
 
-    if (!getPassOptions().closedWorld) {
+    if (getPassOptions().worldMode == WorldMode::Open) {
       Fatal() << "AbstractTypeRefining requires --closed-world";
     }
 
@@ -116,7 +116,8 @@ struct AbstractTypeRefining : public Pass {
     //       module, given closed world, but we'd also need to make sure that
     //       we don't need to make any changes to public types that refer to
     //       them.
-    for (auto type : ModuleUtils::getPublicHeapTypes(*module)) {
+    for (auto type :
+         ModuleUtils::getPublicHeapTypes(*module, getPassOptions().worldMode)) {
       createdTypes.insert(type);
     }
 
@@ -289,8 +290,10 @@ struct AbstractTypeRefining : public Pass {
     // that for Unsubtyping.
     class AbstractTypeRefiningTypeMapper : public TypeMapper {
     public:
-      AbstractTypeRefiningTypeMapper(Module& wasm, const TypeUpdates& mapping)
-        : TypeMapper(wasm, mapping) {}
+      AbstractTypeRefiningTypeMapper(Module& wasm,
+                                     const TypeUpdates& mapping,
+                                     WorldMode worldMode)
+        : TypeMapper(wasm, mapping, worldMode) {}
 
       std::optional<HeapType> getDeclaredSuperType(HeapType oldType) override {
         // We do not want to update subtype relationships.
@@ -298,7 +301,8 @@ struct AbstractTypeRefining : public Pass {
       }
     };
 
-    AbstractTypeRefiningTypeMapper(*module, mapping).map();
+    AbstractTypeRefiningTypeMapper(*module, mapping, getPassOptions().worldMode)
+      .map();
 
     // Refinalize to propagate the type changes we made. For example, a refined
     // cast may lead to a struct.get reading a more refined type using that
@@ -367,6 +371,13 @@ struct AbstractTypeRefining : public Pass {
       // This might cause the casts to incorrectly start succeeding. To avoid
       // that, optimize them out first.
       void visitRefCast(RefCast* curr) {
+        if (curr->ref->type == Type::unreachable ||
+            (curr->desc && curr->desc->type == Type::unreachable)) {
+          // A child may have become unreachable earlier in Preoptimizer, before
+          // ReFinalize has run. Propagate unreachability and skip optimizing.
+          curr->type = Type::unreachable;
+          return;
+        }
         auto optimized = getOptimized(curr->type);
         if (!optimized) {
           return;
@@ -379,7 +390,7 @@ struct AbstractTypeRefining : public Pass {
         Builder builder(*getModule());
         if (curr->type.isExact() || (curr->desc && optimized->isBottom())) {
           if (curr->desc) {
-            if (curr->desc->type.isNullable() &&
+            if (curr->desc->type.isNullableRef() &&
                 !getPassOptions().trapsNeverHappen) {
               curr->desc = builder.makeRefAs(RefAsNonNull, curr->desc);
             }
@@ -398,6 +409,11 @@ struct AbstractTypeRefining : public Pass {
       // If we optimize away a descriptor type, then we must fix up any
       // ref.get_desc of it, as ReFinalize would fix us up to return it.
       void visitRefGetDesc(RefGetDesc* curr) {
+        if (curr->ref->type == Type::unreachable) {
+          // As in visitRefCast, propagate unreachability and skip optimizing.
+          curr->type = Type::unreachable;
+          return;
+        }
         auto optimized = getOptimized(curr->type);
         if (!optimized) {
           return;
@@ -426,6 +442,12 @@ struct AbstractTypeRefining : public Pass {
       }
 
       void visitBrOn(BrOn* curr) {
+        if (curr->ref->type == Type::unreachable ||
+            (curr->desc && curr->desc->type == Type::unreachable)) {
+          // As in visitRefCast, propagate unreachability and skip optimizing.
+          curr->type = Type::unreachable;
+          return;
+        }
         if (curr->op == BrOnNull || curr->op == BrOnNonNull) {
           return;
         }
@@ -438,7 +460,7 @@ struct AbstractTypeRefining : public Pass {
         bool isFail = curr->op == BrOnCastDescEqFail;
         if (curr->castType.isExact() || (curr->desc && optimized->isBottom())) {
           if (curr->desc) {
-            if (curr->desc->type.isNullable() &&
+            if (curr->desc->type.isNullableRef() &&
                 !getPassOptions().trapsNeverHappen) {
               curr->desc = builder.makeRefAs(RefAsNonNull, curr->desc);
             }

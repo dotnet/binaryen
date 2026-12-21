@@ -38,50 +38,6 @@ namespace wasm {
 
 namespace {
 
-using RecGroupInfo = std::vector<HeapType>;
-
-struct HeapTypeInfo {
-  using type_t = HeapType;
-  // Used in assertions to ensure that temporary types don't leak into the
-  // global store.
-  bool isTemp = false;
-  bool isOpen = false;
-  Shareability share = Unshared;
-  // The supertype of this HeapType, if it exists.
-  HeapTypeInfo* supertype = nullptr;
-  // The descriptor of this HeapType, if it exists.
-  HeapTypeInfo* descriptor = nullptr;
-  // The HeapType described by this one, if it exists.
-  HeapTypeInfo* described = nullptr;
-  // The recursion group of this type or null if the recursion group is trivial
-  // (i.e. contains only this type).
-  RecGroupInfo* recGroup = nullptr;
-  size_t recGroupIndex = 0;
-  HeapTypeKind kind;
-  union {
-    Signature signature;
-    Continuation continuation;
-    Struct struct_;
-    Array array;
-  };
-
-  HeapTypeInfo(Signature sig) : kind(HeapTypeKind::Func), signature(sig) {}
-  HeapTypeInfo(Continuation continuation)
-    : kind(HeapTypeKind::Cont), continuation(continuation) {}
-  HeapTypeInfo(const Struct& struct_)
-    : kind(HeapTypeKind::Struct), struct_(struct_) {}
-  HeapTypeInfo(Struct&& struct_)
-    : kind(HeapTypeKind::Struct), struct_(std::move(struct_)) {}
-  HeapTypeInfo(Array array) : kind(HeapTypeKind::Array), array(array) {}
-  ~HeapTypeInfo();
-
-  constexpr bool isSignature() const { return kind == HeapTypeKind::Func; }
-  constexpr bool isContinuation() const { return kind == HeapTypeKind::Cont; }
-  constexpr bool isStruct() const { return kind == HeapTypeKind::Struct; }
-  constexpr bool isArray() const { return kind == HeapTypeKind::Array; }
-  constexpr bool isData() const { return isStruct() || isArray(); }
-};
-
 // Helper for finding the equirecursive least upper bound of two types.
 // Helper for printing types.
 struct TypePrinter {
@@ -209,11 +165,6 @@ public:
 
 namespace wasm {
 namespace {
-
-HeapTypeInfo* getHeapTypeInfo(HeapType ht) {
-  assert(!ht.isBasic());
-  return (HeapTypeInfo*)ht.getID();
-}
 
 HeapType asHeapType(std::unique_ptr<HeapTypeInfo>& info) {
   return HeapType(uintptr_t(info.get()));
@@ -406,15 +357,17 @@ std::optional<HeapType> getBasicHeapTypeLUB(HeapType::BasicHeapType a,
       break;
     case HeapType::array:
     case HeapType::string:
+    case HeapType::waitqueue:
       // As the last non-bottom types in their hierarchies, it should not be
-      // possible for `a` to be array or string. We know that `b` != `a` and
-      // that `b` is not bottom, but that `b` and `a` are in the same hierarchy,
-      // so there are no possible value for `b`.
+      // possible for `a` to be array, string, or waitqueue. We know that `b` !=
+      // `a` and that `b` is not bottom, but that `b` and `a` are in the same
+      // hierarchy, so there are no possible value for `b`.
     case HeapType::none:
     case HeapType::noext:
     case HeapType::nofunc:
     case HeapType::nocont:
     case HeapType::noexn:
+    case HeapType::nowaitqueue:
       // Bottom types already handled.
       WASM_UNREACHABLE("unexpected basic type");
   }
@@ -604,7 +557,7 @@ bool Type::isDefaultable() const {
     }
     return true;
   }
-  return isConcrete() && !isNonNullable();
+  return isConcrete() && !isNonNullableRef();
 }
 
 bool Type::isCastable() const { return isRef() && getHeapType().isCastable(); }
@@ -728,7 +681,7 @@ bool Type::isSubType(Type a, Type b) {
   if (!a.isRef() || !b.isRef()) {
     return false;
   }
-  if (a.isNullable() && !b.isNullable()) {
+  if (a.isNullableRef() && !b.isNullableRef()) {
     return false;
   }
   auto heapTypeA = a.getHeapType();
@@ -785,7 +738,7 @@ Type Type::getLeastUpperBound(Type a, Type b) {
     auto heapTypeB = b.getHeapType();
     if (auto heapType = HeapType::getLeastUpperBound(heapTypeA, heapTypeB)) {
       auto nullability =
-        (a.isNullable() || b.isNullable()) ? Nullable : NonNullable;
+        (a.isNullableRef() || b.isNullableRef()) ? Nullable : NonNullable;
       // If one heap type is bottom, then the exactness comes from the other
       // heap type. Otherwise, the LUB can only be exact if both of the inputs
       // are the same exact heap type.
@@ -827,7 +780,7 @@ Type Type::getGreatestLowerBound(Type a, Type b) {
     return Type::unreachable;
   }
   auto nullability =
-    (a.isNonNullable() || b.isNonNullable()) ? NonNullable : Nullable;
+    (a.isNonNullableRef() || b.isNonNullableRef()) ? NonNullable : Nullable;
   auto exactness = (a.isExact() || b.isExact()) ? Exact : Inexact;
   HeapType heapType;
   if (HeapType::isSubType(heapA, heapB)) {
@@ -879,29 +832,6 @@ HeapType::HeapType(Struct&& struct_) {
 HeapType::HeapType(Array array) {
   new (this)
     HeapType(globalRecGroupStore.insert(std::make_unique<HeapTypeInfo>(array)));
-}
-
-HeapTypeKind HeapType::getKind() const {
-  if (isBasic()) {
-    return HeapTypeKind::Basic;
-  }
-  return getHeapTypeInfo(*this)->kind;
-}
-
-bool HeapType::isOpen() const {
-  if (isBasic()) {
-    return false;
-  } else {
-    return getHeapTypeInfo(*this)->isOpen;
-  }
-}
-
-Shareability HeapType::getShared() const {
-  if (isBasic()) {
-    return (id & SharedMask) != 0 ? Shared : Unshared;
-  } else {
-    return getHeapTypeInfo(*this)->share;
-  }
 }
 
 bool HeapType::isCastable() {
@@ -961,6 +891,8 @@ std::optional<HeapType> HeapType::getSuperType() const {
       case none:
       case exn:
       case noexn:
+      case waitqueue:
+      case nowaitqueue:
         return {};
       case string:
         return HeapType(ext).getBasic(share);
@@ -1028,6 +960,7 @@ size_t HeapType::getDepth() const {
         case HeapType::cont:
         case HeapType::any:
         case HeapType::exn:
+        case HeapType::waitqueue:
           break;
         case HeapType::eq:
         case HeapType::string:
@@ -1043,6 +976,7 @@ size_t HeapType::getDepth() const {
         case HeapType::nocont:
         case HeapType::noext:
         case HeapType::noexn:
+        case HeapType::nowaitqueue:
           // Bottom types are infinitely deep.
           depth = size_t(-1l);
       }
@@ -1084,6 +1018,9 @@ HeapType::BasicHeapType HeapType::getUnsharedBottom() const {
       case string:
       case noext:
         return noext;
+      case waitqueue:
+      case nowaitqueue:
+        return nowaitqueue;
       case nofunc:
         return nofunc;
       case nocont:
@@ -1119,6 +1056,8 @@ HeapType::BasicHeapType HeapType::getUnsharedTop() const {
       return ext;
     case noexn:
       return exn;
+    case nowaitqueue:
+      return waitqueue;
     case ext:
     case func:
     case cont:
@@ -1129,6 +1068,7 @@ HeapType::BasicHeapType HeapType::getUnsharedTop() const {
     case array:
     case exn:
     case string:
+    case waitqueue:
       break;
   }
   WASM_UNREACHABLE("unexpected type");
@@ -1163,6 +1103,8 @@ bool HeapType::isSubType(HeapType a, HeapType b) {
         return aUnshared == HeapType::none;
       case HeapType::string:
         return aUnshared == HeapType::noext;
+      case HeapType::waitqueue:
+        return aUnshared == HeapType::nowaitqueue;
       case HeapType::struct_:
         return aUnshared == HeapType::none || a.isStruct();
       case HeapType::array:
@@ -1172,6 +1114,7 @@ bool HeapType::isSubType(HeapType a, HeapType b) {
       case HeapType::nofunc:
       case HeapType::nocont:
       case HeapType::noexn:
+      case HeapType::nowaitqueue:
         return false;
     }
   }
@@ -1349,6 +1292,11 @@ FeatureSet HeapType::getFeatures() const {
           case HeapType::string:
             feats |= FeatureSet::ReferenceTypes | FeatureSet::Strings;
             return;
+          case HeapType::waitqueue:
+          case HeapType::nowaitqueue:
+            feats |= FeatureSet::ReferenceTypes | FeatureSet::GC |
+                     FeatureSet::SharedEverything;
+            return;
           case HeapType::noext:
           case HeapType::nofunc:
             // Technically introduced in GC, but used internally as part of
@@ -1518,16 +1466,18 @@ std::ostream& operator<<(std::ostream& os,
       return os << "Continuation has invalid function type";
     case TypeBuilder::ErrorReasonKind::InvalidSharedType:
       return os << "Shared types require shared-everything";
-    case TypeBuilder::ErrorReasonKind::InvalidWaitQueue:
-      return os << "Waitqueues require shared-everything";
     case TypeBuilder::ErrorReasonKind::InvalidStringType:
       return os << "String types require strings feature";
+    case TypeBuilder::ErrorReasonKind::InvalidSIMDType:
+      return os << "SIMD types require SIMD feature";
     case TypeBuilder::ErrorReasonKind::InvalidUnsharedField:
       return os << "Heap type has an invalid unshared field";
     case TypeBuilder::ErrorReasonKind::NonStructDescribes:
       return os << "Describes clause on a non-struct type";
     case TypeBuilder::ErrorReasonKind::ForwardDescribesReference:
       return os << "Describes clause is a forward reference";
+    case TypeBuilder::ErrorReasonKind::ForwardDescriptorReference:
+      return os << "Descriptor clause is a forward reference";
     case TypeBuilder::ErrorReasonKind::MismatchedDescribes:
       return os << "Described type is not a matching descriptor";
     case TypeBuilder::ErrorReasonKind::NonStructDescriptor:
@@ -1540,6 +1490,8 @@ std::ostream& operator<<(std::ostream& os,
       return os << "Heap type describes an invalid unshared type";
     case TypeBuilder::ErrorReasonKind::RequiresCustomDescriptors:
       return os << "custom descriptors required but not enabled";
+    case TypeBuilder::ErrorReasonKind::MismatchedDescriptorFinality:
+      return os << "Descriptor and described types have mismatched finality";
     case TypeBuilder::ErrorReasonKind::RecGroupCollision:
       return os
              << "distinct rec groups would be identical after binary writing";
@@ -1571,8 +1523,6 @@ unsigned Field::getByteSize() const {
     case Field::PackedType::i16:
       return 2;
     case Field::PackedType::NotPacked:
-      return 4;
-    case Field::PackedType::WaitQueue:
       return 4;
   }
   WASM_UNREACHABLE("impossible packed type");
@@ -1618,7 +1568,7 @@ std::ostream& TypePrinter::print(Type type) {
     print(type.getTuple());
   } else if (type.isRef()) {
     auto heapType = type.getHeapType();
-    if (type.isNullable() && heapType.isBasic() && !heapType.isShared()) {
+    if (type.isNullableRef() && heapType.isBasic() && !heapType.isShared()) {
       if (type.isExact()) {
         os << "(exact ";
       }
@@ -1654,6 +1604,9 @@ std::ostream& TypePrinter::print(Type type) {
         case HeapType::string:
           os << "stringref";
           break;
+        case HeapType::waitqueue:
+          os << "waitqueueref";
+          break;
         case HeapType::none:
           os << "nullref";
           break;
@@ -1669,6 +1622,9 @@ std::ostream& TypePrinter::print(Type type) {
         case HeapType::noexn:
           os << "nullexnref";
           break;
+        case HeapType::nowaitqueue:
+          os << "nullwaitqueueref";
+          break;
       }
       if (type.isExact()) {
         os << ')';
@@ -1676,7 +1632,7 @@ std::ostream& TypePrinter::print(Type type) {
       return os;
     }
     os << "(ref ";
-    if (type.isNullable()) {
+    if (type.isNullableRef()) {
       os << "null ";
     }
     if (type.isExact()) {
@@ -1729,6 +1685,9 @@ std::ostream& TypePrinter::print(HeapType type) {
       case HeapType::string:
         os << "string";
         break;
+      case HeapType::waitqueue:
+        os << "waitqueue";
+        break;
       case HeapType::none:
         os << "none";
         break;
@@ -1743,6 +1702,9 @@ std::ostream& TypePrinter::print(HeapType type) {
         break;
       case HeapType::noexn:
         os << "noexn";
+        break;
+      case HeapType::nowaitqueue:
+        os << "nowaitqueue";
         break;
     }
     if (type.isShared()) {
@@ -1830,8 +1792,6 @@ std::ostream& TypePrinter::print(const Field& field) {
       os << "i8";
     } else if (packedType == Field::PackedType::i16) {
       os << "i16";
-    } else if (packedType == Field::PackedType::WaitQueue) {
-      os << "waitqueue";
     } else {
       WASM_UNREACHABLE("unexpected packed type");
     }
@@ -2329,6 +2289,11 @@ void TypeBuilder::setOpen(size_t i, bool open) {
   impl->entries[i].info->isOpen = open;
 }
 
+bool TypeBuilder::isOpen(size_t i) const {
+  assert(i < size() && "index out of bounds");
+  return impl->entries[i].info->isOpen;
+}
+
 void TypeBuilder::setShared(size_t i, Shareability share) {
   assert(i < size() && "index out of bounds");
   impl->entries[i].info->share = share;
@@ -2382,10 +2347,9 @@ bool isValidSupertype(const HeapTypeInfo& sub, const HeapTypeInfo& super) {
     return false;
   }
   if (sub.descriptor) {
-    // A supertype of a type with a (descriptor $x) must either not have a
-    // descriptor or have a (descriptor $y) where $y is the declared supertype
-    // of $x.
-    if (super.descriptor && sub.descriptor->supertype != super.descriptor) {
+    // A supertype of a type with a (descriptor $x) must have a (descriptor $y)
+    // where $y is the declared supertype of $x.
+    if (!super.descriptor || sub.descriptor->supertype != super.descriptor) {
       return false;
     }
   } else {
@@ -2425,6 +2389,9 @@ bool isValidSupertype(const HeapTypeInfo& sub, const HeapTypeInfo& super) {
 
 std::optional<TypeBuilder::ErrorReason>
 validateType(Type type, FeatureSet feats, bool isShared) {
+  if (type == Type::v128 && !feats.hasSIMD()) {
+    return TypeBuilder::ErrorReasonKind::InvalidSIMDType;
+  }
   if (type.isRef()) {
     auto heapType = type.getHeapType();
     if (isShared && !heapType.isShared()) {
@@ -2445,10 +2412,6 @@ validateStruct(const Struct& struct_, FeatureSet feats, bool isShared) {
   for (auto& field : struct_.fields) {
     if (auto err = validateType(field.type, feats, isShared)) {
       return err;
-    }
-    if (field.packedType == Field::PackedType::WaitQueue &&
-        !feats.hasSharedEverything()) {
-      return TypeBuilder::ErrorReasonKind::InvalidWaitQueue;
     }
   }
   return std::nullopt;
@@ -2509,7 +2472,6 @@ validateTypeInfo(HeapTypeInfo& info,
     if (info.kind != HeapTypeKind::Struct) {
       return TypeBuilder::ErrorReasonKind::NonStructDescribes;
     }
-    assert(desc->isTemp && "unexpected canonical described type");
     if (!seenTypes.contains(HeapType(uintptr_t(desc)))) {
       return TypeBuilder::ErrorReasonKind::ForwardDescribesReference;
     }
@@ -2654,6 +2616,18 @@ buildRecGroup(std::unique_ptr<RecGroupInfo>&& groupInfo,
           i, TypeBuilder::ErrorReasonKind::ForwardChildReference}};
       }
     }
+    if (auto desc = type.getDescriptorType()) {
+      if (isTemp(*desc) && !seenTypes.contains(*desc)) {
+        return {TypeBuilder::Error{
+          i, TypeBuilder::ErrorReasonKind::ForwardDescriptorReference}};
+      }
+      if (type.isOpen() != desc->isOpen()) {
+        return {TypeBuilder::Error{
+          i, TypeBuilder::ErrorReasonKind::MismatchedDescriptorFinality}};
+      }
+    }
+    // Describes clauses were already checked as we validated each type in the
+    // group.
   }
 
   // The rec group is valid, so we can try to move the group into the global rec
@@ -2825,21 +2799,21 @@ std::unordered_set<HeapType> getIgnorablePublicTypes() {
   return set;
 }
 
+namespace HeapTypes {
+
+HeapType getMutI8Array() { return Array(Field(Field::i8, Mutable)); }
+
+HeapType getMutI16Array() { return Array(Field(Field::i16, Mutable)); }
+
+} // namespace HeapTypes
+
+namespace Types {
+
+Type getI64Pair() { return Type({Type::i64, Type::i64}); }
+
+} // namespace Types
+
 } // namespace wasm
-
-namespace wasm::HeapTypes {
-
-HeapType getMutI8Array() {
-  static HeapType i8Array = Array(Field(Field::i8, Mutable));
-  return i8Array;
-}
-
-HeapType getMutI16Array() {
-  static HeapType i16Array = Array(Field(Field::i16, Mutable));
-  return i16Array;
-}
-
-} // namespace wasm::HeapTypes
 
 namespace std {
 

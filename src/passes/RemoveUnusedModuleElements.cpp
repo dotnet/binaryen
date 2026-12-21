@@ -49,6 +49,7 @@
 #include "ir/utils.h"
 #include "pass.h"
 #include "support/insert_ordered.h"
+#include "support/space.h"
 #include "support/stdckdint.h"
 #include "support/utilities.h"
 #include "wasm-builder.h"
@@ -196,7 +197,7 @@ struct Noter : public PostWalker<Noter, UnifiedExpressionVisitor<Noter>> {
   }
 
   void visitStructGet(StructGet* curr) {
-    if (curr->ref->type == Type::unreachable || curr->ref->type.isNull()) {
+    if (curr->ref->type == Type::unreachable || curr->ref->type.isBottomRef()) {
       return;
     }
     auto type = curr->ref->type.getHeapType();
@@ -292,6 +293,28 @@ struct Analyzer {
     // need to read one place.
     std::unordered_map<HeapType, std::unordered_set<Name>> typeFuncs;
     std::unordered_map<HeapType, std::unordered_set<Name>> typeElems;
+
+    // Maps each heap type of an inexact unknown function item (such as an
+    // imported global.get) to its segments. When a subtype of that heap type is
+    // called indirectly, walking the call type's supertypes finds these
+    // segments without eagerly expanding to all subtypes in the module.
+    std::unordered_map<HeapType, std::unordered_set<Name>> inexactTypeElems;
+
+    // All elems, regardless of type.
+    std::unordered_set<Name> allElems;
+
+    // Whether this table's elems may overlap, i.e., trample each other. In such
+    // a case, we can optimize less: if segment A writes a function, and B
+    // tramples it with a null or with a function of another type, then if we
+    // call that index with the right type for A, the trampling causes a trap -
+    // so we cannot remove the trampling segment, even though it has nothing
+    // that can be called, forcing us to keep it just to preserve the trap.
+    //
+    // We could be more precise here, as currently we "give up" on analyzing
+    // exact overlap, and just stop removing element segments. But such an exact
+    // analysis would be complex, and is rarely needed: when trapsNeverHappen
+    // this is not an issue, and also segment overlap is rare.
+    bool mayHaveOverlappingElems = false;
   };
   std::unordered_map<Name, FlatTableInfo> flatTableInfoMap;
 
@@ -313,24 +336,106 @@ struct Analyzer {
   }
 
   void prepare() {
-    for (auto& elem : module->elementSegments) {
-      if (!elem->table) {
-        continue;
-      }
-      auto& flatTableInfo = flatTableInfoMap[elem->table];
-      for (auto* item : elem->data) {
+    // The spans of element segments for each table. We use this to compute
+    // |mayHaveOverlappingElems|.
+    std::unordered_map<Name, DisjointSpans> tableElemSpans;
+
+    auto notePossibleFunc =
+      [&](FlatTableInfo& info, Expression* item, Name elem = Name()) {
+        // Trace through module-defined immutable globals to find the
+        // underlying constant expression (which may be a RefFunc, RefNull, or
+        // an imported GlobalGet).
+        while (auto* get = item->dynCast<GlobalGet>()) {
+          auto* global = module->getGlobal(get->name);
+          if (global->imported()) {
+            break;
+          }
+          // Note that infinite recursion is not a danger here since a global
+          // can only refer to previous globals.
+          item = global->init;
+        }
         if (auto* refFunc = item->dynCast<RefFunc>()) {
           auto* func = module->getFunction(refFunc->func);
           std::optional<HeapType> type = func->type.getHeapType();
           // Add this function and element to all relevant types: each function
           // might be called by its type, or a supertype.
           while (type) {
-            flatTableInfo.typeFuncs[*type].insert(func->name);
-            flatTableInfo.typeElems[*type].insert(elem->name);
+            info.typeFuncs[*type].insert(func->name);
+            if (elem) {
+              info.typeElems[*type].insert(elem);
+            }
             type = type->getSuperType();
           }
+        } else if (elem && item->type.isFunction()) {
+          // This might be e.g. a global.get of an imported global. Note that
+          // ref.null always has a bottom heap type, for which isFunction() is
+          // false.
+          propagateUnknownFuncElem(info, item->type, elem);
         }
+      };
+
+    for (auto& elem : module->elementSegments) {
+      if (elem->isPassive()) {
+        continue;
       }
+      auto& info = flatTableInfoMap[elem->table];
+      for (auto* item : elem->data) {
+        notePossibleFunc(info, item, elem->name);
+      }
+      info.allElems.insert(elem->name);
+    }
+
+    // Compute elem overlap.
+    for (auto& elem : module->elementSegments) {
+      if (elem->isPassive()) {
+        continue;
+      }
+
+      auto& info = flatTableInfoMap[elem->table];
+
+      // There is at least one elem, this one.
+      assert(!info.allElems.empty());
+      if (info.allElems.size() <= 1) {
+        // This table has just this one elem, so no overlap is possible, even
+        // if the single elem has a non-constant offset.
+        continue;
+      }
+
+      if (auto* c = elem->offset->dynCast<Const>()) {
+        auto start = c->value.getUnsigned();
+        auto end = start + elem->data.size();
+        if (tableElemSpans[elem->table].addAndCheckOverlap({start, end})) {
+          info.mayHaveOverlappingElems = true;
+        }
+      } else {
+        // Offset is not constant, so it might overlap with others.
+        info.mayHaveOverlappingElems = true;
+      }
+    }
+
+    // If a table has an initial value, it is callable as well.
+    for (auto& table : module->tables) {
+      if (table->init) {
+        notePossibleFunc(flatTableInfoMap[table->name], table->init);
+      }
+    }
+  }
+
+  void propagateUnknownFuncElem(FlatTableInfo& info, Type itemType, Name elem) {
+    // We do not know the concrete function (because this might be e.g. a
+    // global.get of an imported global), so this segment might be called by the
+    // item's type, any supertype, or (if inexact) any subtype. Record the
+    // item's type and its supertypes in |typeElems|, and record inexact types
+    // in |inexactTypeElems| so subtype calls find them by walking supertypes.
+    auto type = itemType.getHeapType();
+    for (std::optional<HeapType> super = type; super;
+         super = super->getSuperType()) {
+      if (!info.typeElems[*super].insert(elem).second) {
+        break;
+      }
+    }
+    if (!itemType.isExact()) {
+      info.inexactTypeElems[type].insert(elem);
     }
   }
 
@@ -375,8 +480,15 @@ struct Analyzer {
     return worked;
   }
 
-  // We'll compute SubTypes if we need them.
+  // Lazily compute SubTypes at most once for the module.
   std::optional<SubTypes> subTypes;
+
+  SubTypes& getSubTypes() {
+    if (!subTypes) {
+      subTypes = SubTypes(*module);
+    }
+    return *subTypes;
+  }
 
   void useCallRefType(HeapType type) {
     if (type.isBasic()) {
@@ -385,13 +497,9 @@ struct Analyzer {
       return;
     }
 
-    if (!subTypes) {
-      subTypes = SubTypes(*module);
-    }
-
     // Call all the functions of that signature, and subtypes. We can then
     // forget about them, as those signatures will be marked as called.
-    for (auto subType : subTypes->getSubTypes(type)) {
+    getSubTypes().iterSubTypes(type, [&](HeapType subType, Index depth) {
       auto iter = uncalledRefFuncMap.find(subType);
       if (iter != uncalledRefFuncMap.end()) {
         // We must not have a type in both calledSignatures and
@@ -407,7 +515,8 @@ struct Analyzer {
       }
 
       calledSignatures.insert(subType);
-    }
+      return true;
+    });
   }
 
   std::unordered_set<IndirectCall> usedIndirectCalls;
@@ -423,26 +532,65 @@ struct Analyzer {
     auto [table, type] = call;
 
     // Find callable functions and segments.
-    for (auto& func : flatTableInfoMap[table].typeFuncs[type]) {
+    auto& info = flatTableInfoMap[table];
+    for (auto& func : info.typeFuncs[type]) {
       use({ModuleElementKind::Function, func});
     }
-    for (auto& elem : flatTableInfoMap[table].typeElems[type]) {
+    for (auto& elem : info.typeElems[type]) {
       reference({ModuleElementKind::ElementSegment, elem});
+    }
+    for (auto super = type.getSuperType(); super;
+         super = super->getSuperType()) {
+      if (auto iter = info.inexactTypeElems.find(*super);
+          iter != info.inexactTypeElems.end()) {
+        for (auto& elem : iter->second) {
+          reference({ModuleElementKind::ElementSegment, elem});
+        }
+        info.inexactTypeElems.erase(iter);
+      }
+    }
+
+    // If traps might happen, and the table has an initial value, we must
+    // consider more: imagine that we call a function with the wrong type, so we
+    // trap. The loops above handled all the non-trapping cases - info.typeFuncs
+    // refers to the functions we might actually call successfully. But if we
+    // trap on the wrong type, then we must preserve that trap. To do so, if
+    // there is an initial value of the right type, we must preserve elem
+    // segments with the *wrong* type - they write the function that we trap on
+    // into the table. Without that write, we will call the initial value, and
+    // if it has the right type, we would not trap. (Note that we were using the
+    // fact that we do not distinguish types of traps, in the case without an
+    // initial value - we turned a trap on the wrong type to one on a null.)
+    //
+    // A related situation is a table with element segments that trample valid
+    // values with nulls or functions of the wrong type for a call: when they
+    // overwrite a valid function, they cause a trap, which we must preserve if
+    // traps can happen.
+    if (!options.trapsNeverHappen) {
+      if (module->getTable(table)->init || info.mayHaveOverlappingElems) {
+        // We only need to reference the elem, so it writes its functions - the
+        // functions are not actually called, as we just trap.
+        for (auto& elem : info.allElems) {
+          reference({ModuleElementKind::ElementSegment, elem});
+        }
+      }
     }
 
     // Note a possible call of a function reference as well, if something else
     // might be written into the table during runtime.
-    // TODO: Add an option for immutable initial content like Directize?
+    // TODO: Add an option for immutable initial content like Directize? Can
+    //       also check for grow without set, which leaves initial entries
+    //       fixed.
     if (!tableInfoMap) {
       tableInfoMap = TableUtils::computeTableInfo(*module);
     }
-    if ((*tableInfoMap)[table].mayBeModified) {
+    if ((*tableInfoMap)[table].mayBeModified()) {
       useCallRefType(type);
     }
   }
 
   void useRefFunc(Name func) {
-    if (!options.closedWorld) {
+    if (options.worldMode == WorldMode::Open) {
       // The world is open, so assume the worst and something (inside or outside
       // of the module) can call this.
       use({ModuleElementKind::Function, func});
@@ -472,18 +620,12 @@ struct Analyzer {
 
   void useStructField(StructField structField) {
     if (!readStructFields.contains(structField)) {
-      // Avoid a structured binding as the C++ spec does not allow capturing
-      // them in lambdas, which we need below.
-      auto type = structField.first;
-      auto index = structField.second;
+      auto [type, index] = structField;
 
       // This is the first time we see a read of this data. Note that it is
       // read, and also all subtypes since we might be reading from them as
       // well.
-      if (!subTypes) {
-        subTypes = SubTypes(*module);
-      }
-      subTypes->iterSubTypes(type, [&](HeapType subType, Index depth) {
+      getSubTypes().iterSubTypes(type, [&](HeapType subType, Index depth) {
         auto subStructField = StructField{subType, index};
         readStructFields.insert(subStructField);
 
@@ -608,8 +750,8 @@ struct Analyzer {
     // outside of the code we can see), and when it is reached (if it's
     // unreachable then we don't know the type, and can defer that to DCE to
     // remove).
-    if (!options.closedWorld || curr->type == Type::unreachable ||
-        !curr->is<StructNew>()) {
+    if (options.worldMode == WorldMode::Open ||
+        curr->type == Type::unreachable || !curr->is<StructNew>()) {
       for (auto* child : ChildIterator(curr)) {
         use(child);
       }
@@ -762,6 +904,9 @@ struct Analyzer {
     } else if (kind == ModuleElementKind::ElementSegment) {
       // TODO: We could empty out parts of the segment we don't need.
       auto* segment = module->getElementSegment(value);
+      if (segment->offset) {
+        addReferences(segment->offset);
+      }
       for (auto* item : segment->data) {
         addReferences(item);
       }
@@ -857,7 +1002,7 @@ struct RemoveUnusedModuleElements : public Pass {
       }
     };
     ModuleUtils::iterActiveDataSegments(*module, [&](DataSegment* segment) {
-      if (segment->memory.is()) {
+      if (segment->isActive()) {
         auto* memory = module->getMemory(segment->memory);
         maybeRootSegment(ModuleElementKind::DataSegment,
                          segment->name,
@@ -869,7 +1014,7 @@ struct RemoveUnusedModuleElements : public Pass {
     });
     ModuleUtils::iterActiveElementSegments(
       *module, [&](ElementSegment* segment) {
-        if (segment->table.is()) {
+        if (segment->isActive()) {
           auto* table = module->getTable(segment->table);
           maybeRootSegment(ModuleElementKind::ElementSegment,
                            segment->name,
@@ -1032,7 +1177,7 @@ struct RemoveUnusedModuleElements : public Pass {
     struct NullDescFinder : PostWalker<NullDescFinder> {
       bool mayTrap = false;
       void visitStructNew(StructNew* curr) {
-        if (curr->desc && curr->desc->type.isNullable()) {
+        if (curr->desc && curr->desc->type.isNullableRef()) {
           mayTrap = true;
         }
       }

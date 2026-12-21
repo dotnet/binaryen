@@ -83,7 +83,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
     }
   }
 
-  // Disambiguate betwween Type and VarType.
+  // Disambiguate between Type and VarType.
   void note(Expression** childp, Type::BasicType type) {
     note(childp, VarType{Type(type)});
   }
@@ -448,6 +448,8 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
       case ConvertSVecI16x8ToVecF16x8:
       case ConvertUVecI16x8ToVecF16x8:
       case PromoteLowVecF16x8ToVecF32x4:
+      case DemoteZeroVecF32x4ToVecF16x8:
+      case DemoteZeroVecF64x2ToVecF16x8:
       case AnyTrueVec128:
       case AllTrueVecI8x16:
       case AllTrueVecI16x8:
@@ -694,13 +696,25 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
       case SwizzleVecI8x16:
       case RelaxedSwizzleVecI8x16:
       case RelaxedQ15MulrSVecI16x8:
-      case DotI8x16I7x16SToVecI16x8:
+      case RelaxedDotI8x16I7x16SToVecI16x8:
         note(&curr->left, Type::v128);
         note(&curr->right, Type::v128);
         break;
       case InvalidBinary:
         WASM_UNREACHABLE("invalid binary op");
     }
+  }
+
+  void visitWideIntAddSub(WideIntAddSub* curr) {
+    note(&curr->leftLow, Type::i64);
+    note(&curr->leftHigh, Type::i64);
+    note(&curr->rightLow, Type::i64);
+    note(&curr->rightHigh, Type::i64);
+  }
+
+  void visitWideIntMul(WideIntMul* curr) {
+    note(&curr->left, Type::i64);
+    note(&curr->right, Type::i64);
   }
 
   void visitSelect(Select* curr, std::optional<Type> type = std::nullopt) {
@@ -848,16 +862,18 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
   void visitRefI31(RefI31* curr) { note(&curr->value, Type::i32); }
 
   void visitI31Get(I31Get* curr) {
-    note(&curr->i31, Type(HeapType::i31, Nullable));
+    // Polymorphic over sharedness.
+    note(&curr->i31,
+         VarRef{Nullable, VarAbsHeapType{VarSharedness{0u}, HeapType::i31}});
   }
 
   void visitCallRef(CallRef* curr, std::optional<HeapType> ht = std::nullopt) {
     if (!ht) {
-      if (!curr->target->type.isRef()) {
+      if (!curr->target->type.isSignature()) {
         self().noteUnknown();
         return;
       }
-      ht = curr->target->type.getHeapType().getSignature();
+      ht = curr->target->type.getHeapType();
     }
     auto params = ht->getSignature().params;
     handleCall(curr, params);
@@ -877,11 +893,17 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
       }
       target = curr->type;
     }
+    std::optional<HeapType> desc;
+    if (curr->desc) {
+      desc = target->getHeapType().getDescriptorType();
+      if (!desc) {
+        self().noteUnknown();
+        return;
+      }
+    }
     auto top = target->getHeapType().getTop();
     note(&curr->ref, Type(top, Nullable));
     if (curr->desc) {
-      auto desc = target->getHeapType().getDescriptorType();
-      assert(desc);
       note(&curr->desc, Type(*desc, Nullable, target->getExactness()));
     }
   }
@@ -889,7 +911,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
   void visitRefGetDesc(RefGetDesc* curr,
                        std::optional<HeapType> ht = std::nullopt) {
     if (!ht) {
-      if (!curr->ref->type.isRef()) {
+      if (!curr->ref->type.isRef() || curr->ref->type.isBottomRef()) {
         self().noteUnknown();
         return;
       }
@@ -900,13 +922,15 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
     note(&curr->ref, VarRef{Nullable, VarDefHeapType{VarExactness{0u}, *ht}});
   }
 
-  void visitBrOn(BrOn* curr, std::optional<Type> target = std::nullopt) {
+  void visitBrOn(BrOn* curr,
+                 std::optional<Type> in = std::nullopt,
+                 std::optional<Type> out = std::nullopt) {
     switch (curr->op) {
       case BrOnNull:
       case BrOnNonNull:
         // br_on(_non)_null is polymorphic over reference types and does not
         // take a type immediate.
-        assert(!target);
+        assert(!in && !out);
         // Polymorphic over heap types.
         note(&curr->ref, VarRef{Nullable, VarHeapType{0u}});
         return;
@@ -914,16 +938,23 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
       case BrOnCastFail:
       case BrOnCastDescEq:
       case BrOnCastDescEqFail: {
-        if (!target) {
+        assert(!!in == !!out);
+        if (!out) {
           assert(curr->castType.isRef());
-          target = curr->castType;
+          out = curr->castType;
+          in = Type(out->getHeapType().getTop(), Nullable);
         }
-        auto top = target->getHeapType().getTop();
-        note(&curr->ref, Type(top, Nullable));
+        std::optional<HeapType> desc;
         if (curr->op == BrOnCastDescEq || curr->op == BrOnCastDescEqFail) {
-          auto desc = target->getHeapType().getDescriptorType();
-          assert(desc);
-          note(&curr->desc, Type(*desc, Nullable));
+          desc = out->getHeapType().getDescriptorType();
+          if (!desc) {
+            self().noteUnknown();
+            return;
+          }
+        }
+        note(&curr->ref, *in);
+        if (desc) {
+          note(&curr->desc, Type(*desc, Nullable, out->getExactness()));
         }
         return;
       }
@@ -932,7 +963,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
   }
 
   void visitStructNew(StructNew* curr) {
-    if (!curr->type.isRef()) {
+    if (!curr->type.isStruct()) {
       self().noteUnknown();
       return;
     }
@@ -944,14 +975,14 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
       }
     }
     if (auto desc = curr->type.getHeapType().getDescriptorType()) {
-      note(&curr->desc, Type(*desc, NonNullable, Exact));
+      note(&curr->desc, Type(*desc, Nullable, Exact));
     }
   }
 
   void visitStructGet(StructGet* curr,
                       std::optional<HeapType> ht = std::nullopt) {
     if (!ht) {
-      if (!curr->ref->type.isRef()) {
+      if (!curr->ref->type.isStruct()) {
         self().noteUnknown();
         return;
       }
@@ -963,7 +994,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
   void visitStructSet(StructSet* curr,
                       std::optional<HeapType> ht = std::nullopt) {
     if (!ht) {
-      if (!curr->ref->type.isRef()) {
+      if (!curr->ref->type.isStruct()) {
         self().noteUnknown();
         return;
       }
@@ -978,7 +1009,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
   void visitStructRMW(StructRMW* curr,
                       std::optional<HeapType> ht = std::nullopt) {
     if (!ht) {
-      if (!curr->ref->type.isRef()) {
+      if (!curr->ref->type.isStruct()) {
         self().noteUnknown();
         return;
       }
@@ -993,7 +1024,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
   void visitStructCmpxchg(StructCmpxchg* curr,
                           std::optional<HeapType> ht = std::nullopt) {
     if (!ht) {
-      if (!curr->ref->type.isRef()) {
+      if (!curr->ref->type.isStruct()) {
         self().noteUnknown();
         return;
       }
@@ -1023,27 +1054,30 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
     }
 
     note(&curr->ref, Type(*ht, Nullable));
-    note(&curr->expected, Type(Type::BasicType::i32));
+    note(&curr->waitqueue, Type(HeapTypes::sharedWaitqueue, Nullable));
+    auto expectedType = ht->getStruct().fields[curr->index].type;
+    if (expectedType.isRef()) {
+      expectedType = Type(HeapTypes::eq.getBasic(Shared), Nullable);
+    }
+    note(&curr->expected, expectedType);
     note(&curr->timeout, Type(Type::BasicType::i64));
   }
 
-  void visitStructNotify(StructNotify* curr,
-                         std::optional<HeapType> ht = std::nullopt) {
-    if (!ht) {
-      if (!curr->ref->type.isStruct()) {
-        self().noteUnknown();
-        return;
-      }
-      ht = curr->ref->type.getHeapType();
-    }
+  void visitWaitqueueNew(WaitqueueNew* curr) {}
 
-    note(&curr->ref, Type(*ht, Nullable));
+  void visitWaitqueueNotify(WaitqueueNotify* curr) {
+    note(&curr->waitqueue, Type(HeapTypes::sharedWaitqueue, Nullable));
     note(&curr->count, Type(Type::BasicType::i32));
+  }
+
+  void visitPublish(Publish* curr) {
+    // Polymorphic over heap types.
+    note(&curr->ref, VarRef{Nullable, VarHeapType{0u}});
   }
 
   void visitArrayNew(ArrayNew* curr) {
     if (!curr->isWithDefault()) {
-      if (!curr->type.isRef()) {
+      if (!curr->type.isArray()) {
         self().noteUnknown();
         return;
       }
@@ -1063,7 +1097,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
   }
 
   void visitArrayNewFixed(ArrayNewFixed* curr) {
-    if (!curr->type.isRef()) {
+    if (!curr->type.isArray()) {
       self().noteUnknown();
       return;
     }
@@ -1076,7 +1110,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
   void visitArrayGet(ArrayGet* curr,
                      std::optional<HeapType> ht = std::nullopt) {
     if (!ht) {
-      if (!curr->ref->type.isRef()) {
+      if (!curr->ref->type.isArray()) {
         self().noteUnknown();
         return;
       }
@@ -1089,7 +1123,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
   void visitArraySet(ArraySet* curr,
                      std::optional<HeapType> ht = std::nullopt) {
     if (!ht) {
-      if (!curr->ref->type.isRef()) {
+      if (!curr->ref->type.isArray()) {
         self().noteUnknown();
         return;
       }
@@ -1104,7 +1138,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
   void visitArrayLoad(ArrayLoad* curr,
                       std::optional<HeapType> ht = std::nullopt) {
     if (!ht) {
-      if (!curr->ref->type.isRef()) {
+      if (!curr->ref->type.isArray()) {
         self().noteUnknown();
         return;
       }
@@ -1118,7 +1152,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
                        std::optional<HeapType> ht = std::nullopt,
                        std::optional<Type> valueType = std::nullopt) {
     if (!ht) {
-      if (!curr->ref->type.isRef()) {
+      if (!curr->ref->type.isArray()) {
         self().noteUnknown();
         return;
       }
@@ -1135,21 +1169,23 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
   }
 
   void visitArrayLen(ArrayLen* curr) {
-    note(&curr->ref, Type(HeapType::array, Nullable));
+    // Polymorphic over sharedness.
+    note(&curr->ref,
+         VarRef{Nullable, VarAbsHeapType{VarSharedness{0u}, HeapType::array}});
   }
 
   void visitArrayCopy(ArrayCopy* curr,
                       std::optional<HeapType> dest = std::nullopt,
                       std::optional<HeapType> src = std::nullopt) {
     if (!dest) {
-      if (!curr->destRef->type.isRef()) {
+      if (!curr->destRef->type.isArray()) {
         self().noteUnknown();
         return;
       }
       dest = curr->destRef->type.getHeapType();
     }
     if (!src) {
-      if (!curr->srcRef->type.isRef()) {
+      if (!curr->srcRef->type.isArray()) {
         self().noteUnknown();
         return;
       }
@@ -1165,7 +1201,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
   void visitArrayFill(ArrayFill* curr,
                       std::optional<HeapType> ht = std::nullopt) {
     if (!ht) {
-      if (!curr->ref->type.isRef()) {
+      if (!curr->ref->type.isArray()) {
         self().noteUnknown();
         return;
       }
@@ -1181,7 +1217,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
   void visitArrayInitData(ArrayInitData* curr,
                           std::optional<HeapType> ht = std::nullopt) {
     if (!ht) {
-      if (!curr->ref->type.isRef()) {
+      if (!curr->ref->type.isArray()) {
         self().noteUnknown();
         return;
       }
@@ -1196,7 +1232,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
   void visitArrayInitElem(ArrayInitElem* curr,
                           std::optional<HeapType> ht = std::nullopt) {
     if (!ht) {
-      if (!curr->ref->type.isRef()) {
+      if (!curr->ref->type.isArray()) {
         self().noteUnknown();
         return;
       }
@@ -1211,7 +1247,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
   void visitArrayRMW(ArrayRMW* curr,
                      std::optional<HeapType> ht = std::nullopt) {
     if (!ht) {
-      if (!curr->ref->type.isRef()) {
+      if (!curr->ref->type.isArray()) {
         self().noteUnknown();
         return;
       }
@@ -1226,7 +1262,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
   void visitArrayCmpxchg(ArrayCmpxchg* curr,
                          std::optional<HeapType> ht = std::nullopt) {
     if (!ht) {
-      if (!curr->ref->type.isRef()) {
+      if (!curr->ref->type.isArray()) {
         self().noteUnknown();
         return;
       }
@@ -1235,8 +1271,11 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
     Type type = ht->getArray().element.type;
     note(&curr->ref, Type(*ht, Nullable));
     note(&curr->index, Type::i32);
-    // TODO: (shared eq) as appropriate.
-    note(&curr->expected, type.isRef() ? Type(HeapType::eq, Nullable) : type);
+    note(
+      &curr->expected,
+      type.isRef()
+        ? Type(HeapTypes::eq.getBasic(type.getHeapType().getShared()), Nullable)
+        : type);
     note(&curr->replacement, type);
   }
 
@@ -1327,20 +1366,27 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
     note(&curr->end, Type::i32);
   }
 
-  void visitContNew(ContNew* curr) { note(&curr->func, curr->type); }
+  void visitContNew(ContNew* curr) {
+    if (!curr->type.isContinuation()) {
+      self().noteUnknown();
+      return;
+    }
+    note(&curr->func,
+         Type(curr->type.getHeapType().getContinuation().type, Nullable));
+  }
 
   void visitContBind(ContBind* curr,
                      std::optional<HeapType> src = std::nullopt,
                      std::optional<HeapType> dest = std::nullopt) {
     if (!src) {
-      if (!curr->cont->type.isRef()) {
+      if (!curr->cont->type.isContinuation()) {
         self().noteUnknown();
         return;
       }
       src = curr->cont->type.getHeapType();
     }
     if (!dest) {
-      if (!curr->type.isRef()) {
+      if (!curr->type.isContinuation()) {
         self().noteUnknown();
         return;
       }
@@ -1367,7 +1413,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
 
   void visitResume(Resume* curr, std::optional<HeapType> ct = std::nullopt) {
     if (!ct) {
-      if (!curr->cont->type.isRef()) {
+      if (!curr->cont->type.isContinuation()) {
         self().noteUnknown();
         return;
       }
@@ -1385,7 +1431,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
   void visitResumeThrow(ResumeThrow* curr,
                         std::optional<HeapType> ct = std::nullopt) {
     if (!ct) {
-      if (!curr->cont->type.isRef()) {
+      if (!curr->cont->type.isContinuation()) {
         self().noteUnknown();
         return;
       }
@@ -1409,7 +1455,7 @@ template<typename Subtype> struct ChildTyper : OverriddenVisitor<Subtype> {
   void visitStackSwitch(StackSwitch* curr,
                         std::optional<HeapType> ct = std::nullopt) {
     if (!ct) {
-      if (!curr->cont->type.isRef()) {
+      if (!curr->cont->type.isContinuation()) {
         self().noteUnknown();
         return;
       }

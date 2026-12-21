@@ -137,7 +137,7 @@ struct PrintSExpression : public UnifiedExpressionVisitor<PrintSExpression> {
   // not yet printed any debug location, or that we last printed an
   // annotation indicating that the expression had no associated
   // debug location.
-  std::optional<Function::DebugLocation> lastPrintedLocation;
+  Function::DebugLocations lastPrintedLocation;
   bool debugInfo;
 
   // Used to print delegate's depth argument when it throws to the caller
@@ -252,23 +252,25 @@ struct PrintSExpression : public UnifiedExpressionVisitor<PrintSExpression> {
   }
 
   std::ostream& printBlockType(Signature sig) {
-    assert(sig.params == Type::none);
-    if (sig.results == Type::none) {
-      return o;
-    }
-    if (sig.results.isTuple()) {
+    if (sig.params != Type::none || sig.results.isTuple()) {
       if (auto it = signatureTypes.find(sig); it != signatureTypes.end()) {
-        o << "(type ";
+        o << " (type ";
         printHeapTypeName(it->second);
-        o << ") ";
+        o << ')';
       }
     }
-    printResultType(sig.results);
+    if (sig.params != Type::none) {
+      o << ' ';
+      printParamType(sig.params);
+    }
+    if (sig.results != Type::none) {
+      o << ' ';
+      printResultType(sig.results);
+    }
     return o;
   }
 
-  void
-  printDebugLocation(const std::optional<Function::DebugLocation>& location);
+  void printDebugLocation(const Function::DebugLocations& locations);
 
   // Prints debug info for a delimiter in an expression.
   void printDebugDelimiterLocation(Expression* curr, Index i);
@@ -320,63 +322,6 @@ struct PrintSExpression : public UnifiedExpressionVisitor<PrintSExpression> {
   void visitTryTable(TryTable* curr);
 
   void printUnreachableReplacement(Expression* curr);
-  bool maybePrintUnreachableReplacement(Expression* curr, Type type);
-  void visitRefCast(RefCast* curr) {
-    if ((curr->desc && curr->desc->type != Type::unreachable) ||
-        !maybePrintUnreachableReplacement(curr, curr->type)) {
-      visitExpression(curr);
-    }
-  }
-  void visitStructNew(StructNew* curr) {
-    if (!maybePrintUnreachableReplacement(curr, curr->type)) {
-      visitExpression(curr);
-    }
-  }
-  void visitArrayNew(ArrayNew* curr) {
-    if (!maybePrintUnreachableReplacement(curr, curr->type)) {
-      visitExpression(curr);
-    }
-  }
-  void visitArrayNewData(ArrayNewData* curr) {
-    if (!maybePrintUnreachableReplacement(curr, curr->type)) {
-      visitExpression(curr);
-    }
-  }
-  void visitArrayNewElem(ArrayNewElem* curr) {
-    if (!maybePrintUnreachableReplacement(curr, curr->type)) {
-      visitExpression(curr);
-    }
-  }
-  void visitArrayNewFixed(ArrayNewFixed* curr) {
-    if (!maybePrintUnreachableReplacement(curr, curr->type)) {
-      visitExpression(curr);
-    }
-  }
-  void visitContNew(ContNew* curr) {
-    if (!maybePrintUnreachableReplacement(curr, curr->type)) {
-      visitExpression(curr);
-    }
-  }
-  void visitContBind(ContBind* curr) {
-    if (!maybePrintUnreachableReplacement(curr, curr->type)) {
-      visitExpression(curr);
-    }
-  }
-  void visitResume(Resume* curr) {
-    if (!maybePrintUnreachableReplacement(curr, curr->type)) {
-      visitExpression(curr);
-    }
-  }
-  void visitResumeThrow(ResumeThrow* curr) {
-    if (!maybePrintUnreachableReplacement(curr, curr->type)) {
-      visitExpression(curr);
-    }
-  }
-  void visitStackSwitch(StackSwitch* curr) {
-    if (!maybePrintUnreachableReplacement(curr, curr->type)) {
-      visitExpression(curr);
-    }
-  }
 
   // Module-level visitors
   void handleSignature(Function* curr, bool printImplicitNames = false);
@@ -419,6 +364,35 @@ struct PrintExpressionContents
       currFunction(parent.currFunction), o(parent.o),
       features(wasm ? wasm->features : FeatureSet::All), full(isFullForced()) {}
 
+  using OverriddenVisitor<PrintExpressionContents>::visit;
+
+  void visit(StackInst* inst) {
+    if (inst->op == StackInst::Basic) {
+      visit(inst->origin);
+      return;
+    }
+    assert(inst->op == StackInst::ControlFlowBegin);
+    switch (inst->origin->_id) {
+      case Expression::BlockId:
+        visitBlock(inst->origin->cast<Block>(), inst->params);
+        break;
+      case Expression::IfId:
+        visitIf(inst->origin->cast<If>(), inst->params);
+        break;
+      case Expression::LoopId:
+        visitLoop(inst->origin->cast<Loop>(), inst->params);
+        break;
+      case Expression::TryId:
+        visitTry(inst->origin->cast<Try>(), inst->params);
+        break;
+      case Expression::TryTableId:
+        visitTryTable(inst->origin->cast<TryTable>(), inst->params);
+        break;
+      default:
+        WASM_UNREACHABLE("unexpected control flow");
+    }
+  }
+
   std::ostream& printType(Type type) { return parent.printType(type); }
 
   std::ostream& printHeapTypeName(HeapType type) {
@@ -433,8 +407,11 @@ struct PrintExpressionContents
     return parent.printParamType(type);
   }
 
-  std::ostream& printBlockType(Signature sig) {
-    return parent.printBlockType(sig);
+  void printBlockType(Type results, Type params = Type::none) {
+    if (results == Type::unreachable) {
+      results = Type::none;
+    }
+    parent.printBlockType(Signature(params, results));
   }
 
   void printMemoryPostfix(uint8_t bytes, Type type) {
@@ -464,18 +441,15 @@ struct PrintExpressionContents
     return o;
   }
 
-  void visitBlock(Block* curr) {
+  void visitBlock(Block* curr, Type params = Type::none) {
     printMedium(o, "block");
     if (curr->name.is()) {
       o << ' ';
       curr->name.print(o);
     }
-    if (curr->type.isConcrete()) {
-      o << ' ';
-      printBlockType(Signature(Type::none, curr->type));
-    }
+    printBlockType(curr->type, params);
   }
-  void visitIf(If* curr) {
+  void visitIf(If* curr, Type params = Type::none) {
     printMedium(o, "if");
     // Ifs are unreachable if their condition is unreachable, but in that case
     // the arms might have some concrete type we have to account for to produce
@@ -484,21 +458,15 @@ struct PrintExpressionContents
     if (curr->condition->type == Type::unreachable && curr->ifFalse) {
       type = Type::getLeastUpperBound(curr->ifTrue->type, curr->ifFalse->type);
     }
-    if (type.isConcrete()) {
-      o << ' ';
-      printBlockType(Signature(Type::none, type));
-    }
+    printBlockType(type, params);
   }
-  void visitLoop(Loop* curr) {
+  void visitLoop(Loop* curr, Type params = Type::none) {
     printMedium(o, "loop");
     if (curr->name.is()) {
       o << ' ';
       curr->name.print(o);
     }
-    if (curr->type.isConcrete()) {
-      o << ' ';
-      printBlockType(Signature(Type::none, curr->type));
-    }
+    printBlockType(curr->type, params);
   }
   void visitBreak(Break* curr) {
     if (curr->condition) {
@@ -555,7 +523,10 @@ struct PrintExpressionContents
     printLocal(curr->index, currFunction, o);
   }
   void visitLocalSet(LocalSet* curr) {
-    if (curr->isTee()) {
+    // Print unreachable tees as sets. This makes the output valid WebAssembly
+    // in more cases because it avoids pushing a concrete type (which may not
+    // be the type required by the next instruction) onto a polymorphic stack.
+    if (curr->isTee() && curr->type != Type::unreachable) {
       printMedium(o, "local.tee ");
     } else {
       printMedium(o, "local.set ");
@@ -701,7 +672,10 @@ struct PrintExpressionContents
       o << " offset=" << curr->offset;
     }
   }
-  void visitAtomicFence(AtomicFence* curr) { printMedium(o, "atomic.fence"); }
+  void visitAtomicFence(AtomicFence* curr) {
+    printMedium(o, "atomic.fence");
+    printMemoryOrder(curr->order);
+  }
   void visitPause(Pause* curr) { printMedium(o, "pause"); }
   void visitSIMDExtract(SIMDExtract* curr) {
     prepareColor(o);
@@ -779,17 +753,17 @@ struct PrintExpressionContents
       case Bitselect:
         o << "v128.bitselect";
         break;
-      case LaneselectI8x16:
-        o << "i8x16.laneselect";
+      case RelaxedLaneselectI8x16:
+        o << "i8x16.relaxed_laneselect";
         break;
-      case LaneselectI16x8:
-        o << "i16x8.laneselect";
+      case RelaxedLaneselectI16x8:
+        o << "i16x8.relaxed_laneselect";
         break;
-      case LaneselectI32x4:
-        o << "i32x4.laneselect";
+      case RelaxedLaneselectI32x4:
+        o << "i32x4.relaxed_laneselect";
         break;
-      case LaneselectI64x2:
-        o << "i64x2.laneselect";
+      case RelaxedLaneselectI64x2:
+        o << "i64x2.relaxed_laneselect";
         break;
       case MaddVecF16x8:
         o << "f16x8.madd";
@@ -809,8 +783,8 @@ struct PrintExpressionContents
       case RelaxedNmaddVecF64x2:
         o << "f64x2.relaxed_nmadd";
         break;
-      case DotI8x16I7x16AddSToVecI32x4:
-        o << "i32x4.dot_i8x16_i7x16_add_s";
+      case RelaxedDotI8x16I7x16AddSToVecI32x4:
+        o << "i32x4.relaxed_dot_i8x16_i7x16_add_s";
         break;
     }
     restoreNormalColor(o);
@@ -1404,8 +1378,14 @@ struct PrintExpressionContents
       case PromoteLowVecF16x8ToVecF32x4:
         o << "f32x4.promote_low_f16x8";
         break;
+      case DemoteZeroVecF32x4ToVecF16x8:
+        o << "f16x8.demote_f32x4_zero";
+        break;
+      case DemoteZeroVecF64x2ToVecF16x8:
+        o << "f16x8.demote_f64x2_zero";
+        break;
       case InvalidUnary:
-        WASM_UNREACHABLE("unvalid unary operator");
+        WASM_UNREACHABLE("invalid unary operator");
     }
     restoreNormalColor(o);
   }
@@ -2073,12 +2053,40 @@ struct PrintExpressionContents
       case RelaxedQ15MulrSVecI16x8:
         o << "i16x8.relaxed_q15mulr_s";
         break;
-      case DotI8x16I7x16SToVecI16x8:
-        o << "i16x8.dot_i8x16_i7x16_s";
+      case RelaxedDotI8x16I7x16SToVecI16x8:
+        o << "i16x8.relaxed_dot_i8x16_i7x16_s";
         break;
 
       case InvalidBinary:
-        WASM_UNREACHABLE("unvalid binary operator");
+        WASM_UNREACHABLE("invalid binary operator");
+    }
+    restoreNormalColor(o);
+  }
+  void visitWideIntAddSub(WideIntAddSub* curr) {
+    prepareColor(o);
+    switch (curr->op) {
+      case AddInt128: {
+        o << "i64.add128";
+        break;
+      }
+      case SubInt128: {
+        o << "i64.sub128";
+        break;
+      }
+    }
+    restoreNormalColor(o);
+  }
+  void visitWideIntMul(WideIntMul* curr) {
+    prepareColor(o);
+    switch (curr->op) {
+      case MulWideSInt64: {
+        o << "i64.mul_wide_s";
+        break;
+      }
+      case MulWideUInt64: {
+        o << "i64.mul_wide_u";
+        break;
+      }
     }
     restoreNormalColor(o);
   }
@@ -2153,23 +2161,17 @@ struct PrintExpressionContents
     printMedium(o, "elem.drop ");
     curr->segment.print(o);
   }
-  void visitTry(Try* curr) {
+  void visitTry(Try* curr, Type params = Type::none) {
     printMedium(o, "try");
     if (curr->name.is()) {
       o << ' ';
       curr->name.print(o);
     }
-    if (curr->type.isConcrete()) {
-      o << ' ';
-      printBlockType(Signature(Type::none, curr->type));
-    }
+    printBlockType(curr->type, params);
   }
-  void visitTryTable(TryTable* curr) {
+  void visitTryTable(TryTable* curr, Type params = Type::none) {
     printMedium(o, "try_table");
-    if (curr->type.isConcrete()) {
-      o << ' ';
-      printBlockType(Signature(Type::none, curr->type));
-    }
+    printBlockType(curr->type, params);
     for (Index i = 0; i < curr->catchTags.size(); i++) {
       o << " (";
       if (curr->catchTags[i]) {
@@ -2346,6 +2348,9 @@ struct PrintExpressionContents
       case MemoryOrder::AcqRel:
         o << " acqrel";
         break;
+      case MemoryOrder::Relaxed:
+        o << " relaxed";
+        break;
     }
   }
 
@@ -2416,13 +2421,13 @@ struct PrintExpressionContents
     o << ' ';
     o << curr->index;
   }
-  void visitStructNotify(StructNotify* curr) {
-    printMedium(o, "struct.notify");
-    o << ' ';
-    printHeapTypeName(curr->ref->type.getHeapType());
-    o << ' ';
-    o << curr->index;
+  void visitWaitqueueNew(WaitqueueNew* curr) {
+    printMedium(o, "waitqueue.new");
   }
+  void visitWaitqueueNotify(WaitqueueNotify* curr) {
+    printMedium(o, "waitqueue.notify");
+  }
+  void visitPublish(Publish* curr) { printMedium(o, "publish"); }
   void visitArrayNew(ArrayNew* curr) {
     printMedium(o, "array.new");
     if (curr->isWithDefault()) {
@@ -2482,7 +2487,9 @@ struct PrintExpressionContents
     printHeapTypeName(curr->ref->type.getHeapType());
   }
   void visitArrayLoad(ArrayLoad* curr) {
-    prepareColor(o) << forceConcrete(curr->type);
+    // Whatever type we print must be valid for the alignment, which matters
+    // when the type is unreachable and we must pick one.
+    prepareColor(o) << forceConcrete(curr->type, curr->align);
     o << ".load";
     if (curr->type != Type::unreachable &&
         curr->bytes < curr->type.getByteSize()) {
@@ -2496,10 +2503,18 @@ struct PrintExpressionContents
     printMinor(o, "type ");
     printHeapTypeName(curr->ref->type.getHeapType());
     o << ')';
+    if (curr->offset) {
+      o << " offset=" << curr->offset;
+    }
+    if (curr->align != curr->bytes) {
+      o << " align=" << curr->align;
+    }
   }
 
   void visitArrayStore(ArrayStore* curr) {
-    prepareColor(o) << forceConcrete(curr->value->type);
+    // Whatever type we print must be valid for the alignment, which matters
+    // when the value is unreachable and we must pick one.
+    prepareColor(o) << forceConcrete(curr->value->type, curr->align);
     o << ".store";
     printStorePostfix(curr->bytes, curr->value->type);
     o << " ";
@@ -2509,6 +2524,12 @@ struct PrintExpressionContents
     printMinor(o, "type ");
     printHeapTypeName(curr->ref->type.getHeapType());
     o << ')';
+    if (curr->offset) {
+      o << " offset=" << curr->offset;
+    }
+    if (curr->align != curr->bytes) {
+      o << " align=" << curr->align;
+    }
   }
   void visitArrayLen(ArrayLen* curr) { printMedium(o, "array.len"); }
   void visitArrayCopy(ArrayCopy* curr) {
@@ -2589,10 +2610,9 @@ struct PrintExpressionContents
     // Re-encode from WTF-16 to WTF-8.
     std::stringstream wtf8;
     [[maybe_unused]] bool valid =
-      String::convertWTF16ToWTF8(wtf8, curr->string.str);
+      String::convertWTF16ToWTF8(wtf8, curr->string.view());
     assert(valid);
-    // TODO: Use wtf8.view() once we have C++20.
-    String::printEscaped(o, wtf8.str());
+    String::printEscaped(o, wtf8.view());
   }
   void visitStringMeasure(StringMeasure* curr) {
     switch (curr->op) {
@@ -2711,7 +2731,9 @@ struct PrintExpressionContents
 void PrintSExpression::setModule(Module* module) {
   currModule = module;
   if (module) {
-    heapTypes = ModuleUtils::getOptimizedIndexedHeapTypes(*module).types;
+    heapTypes = ModuleUtils::getOptimizedIndexedHeapTypes(
+                  *module, moduleStackIR ? &*moduleStackIR : nullptr)
+                  .types;
     for (auto type : heapTypes) {
       if (type.isSignature()) {
         signatureTypes.insert({type.getSignature(), type});
@@ -2748,33 +2770,36 @@ std::ostream& PrintSExpression::printPrefixedTypes(const char* prefix,
 }
 
 void PrintSExpression::printDebugLocation(
-  const std::optional<Function::DebugLocation>& location) {
+  const Function::DebugLocations& locations) {
   if (minify) {
     return;
   }
   // Do not skip repeated debug info in full mode, for less-confusing debugging:
   // full mode prints out everything in the most verbose manner.
-  if (lastPrintedLocation == location && indent > lastPrintIndent && !full) {
+  if (lastPrintedLocation == locations && indent > lastPrintIndent && !full) {
     return;
   }
-  lastPrintedLocation = location;
+  lastPrintedLocation = locations;
   lastPrintIndent = indent;
-  if (!location) {
+  if (locations.empty()) {
     o << ";;@\n";
+    doIndent(o, indent);
   } else {
-    auto fileName = currModule->debugInfoFileNames[location->fileIndex];
-    o << ";;@ " << fileName << ":" << location->lineNumber << ":"
-      << location->columnNumber;
+    for (const auto& loc : locations) {
+      auto fileName = currModule->debugInfoFileNames[loc.fileIndex];
+      o << ";;@ " << fileName << ":" << loc.lineNumber << ":"
+        << loc.columnNumber;
 
-    if (location->symbolNameIndex) {
-      auto symbolName =
-        currModule->debugInfoSymbolNames[*(location->symbolNameIndex)];
-      o << ":" << symbolName;
+      if (loc.symbolNameIndex) {
+        auto symbolName =
+          currModule->debugInfoSymbolNames[*(loc.symbolNameIndex)];
+        o << ":" << symbolName;
+      }
+
+      o << '\n';
+      doIndent(o, indent);
     }
-
-    o << '\n';
   }
-  doIndent(o, indent);
 }
 
 void PrintSExpression::printMetadata(Expression* curr) {
@@ -2784,7 +2809,7 @@ void PrintSExpression::printMetadata(Expression* curr) {
         iter != currFunction->debugLocations.end()) {
       printDebugLocation(iter->second);
     } else {
-      printDebugLocation(std::nullopt);
+      printDebugLocation({});
     }
 
     // Show a binary position, if there is one.
@@ -2792,8 +2817,9 @@ void PrintSExpression::printMetadata(Expression* curr) {
       if (auto iter = currFunction->expressionLocations.find(curr);
           iter != currFunction->expressionLocations.end()) {
         Colors::grey(o);
-        o << ";; code offset: 0x" << std::hex << iter->second.start << std::dec
-          << '\n';
+        const auto& span = iter->second;
+        o << ";; code offset: 0x" << std::hex << span.start << " - 0x"
+          << span.end << std::dec << '\n';
         restoreNormalColor(o);
         doIndent(o, indent);
       }
@@ -2858,6 +2884,23 @@ void PrintSExpression::printCodeAnnotations(const CodeAnnotation& annotation) {
   if (annotation.idempotent) {
     Colors::grey(o);
     o << "(@" << Annotations::IdempotentHint << ")\n";
+    restoreNormalColor(o);
+    doIndent(o, indent);
+  }
+  if (annotation.toolchainInline) {
+    Colors::grey(o);
+    std::ofstream saved;
+    saved.copyfmt(o);
+    o << "(@" << Annotations::ToolchainInlineHint << " \"\\" << std::hex
+      << std::setfill('0') << std::setw(2) << int(*annotation.toolchainInline)
+      << "\")\n";
+    o.copyfmt(saved);
+    restoreNormalColor(o);
+    doIndent(o, indent);
+  }
+  if (annotation.noReturn) {
+    Colors::grey(o);
+    o << "(@" << Annotations::NoReturnHint << ")\n";
     restoreNormalColor(o);
     doIndent(o, indent);
   }
@@ -2989,11 +3032,11 @@ void PrintSExpression::visitBlock(Block* curr) {
 }
 
 void PrintSExpression::visitIf(If* curr) {
-  controlFlowDepth++;
   o << '(';
   printExpressionContents(curr);
   incIndent();
   printFullLine(curr->condition);
+  controlFlowDepth++;
   doIndent(o, indent);
   o << "(then";
   incIndent();
@@ -3143,19 +3186,6 @@ void PrintSExpression::printUnreachableReplacement(Expression* curr) {
   decIndent();
 }
 
-bool PrintSExpression::maybePrintUnreachableReplacement(Expression* curr,
-                                                        Type type) {
-  // When we cannot print an instruction because the child from which it's
-  // supposed to get a type immediate is unreachable, then we print a
-  // semantically-equivalent block that drops each of the children and ends in
-  // an unreachable.
-  if (type == Type::unreachable) {
-    printUnreachableReplacement(curr);
-    return true;
-  }
-  return false;
-}
-
 static bool requiresExplicitFuncType(HeapType type) {
   // When the `(type $f)` in a function's typeuse is omitted, the typeuse
   // matches or declares an MVP function type. When the intended type is not an
@@ -3226,7 +3256,7 @@ void PrintSExpression::visitExport(Export* curr) {
   o << '(';
   printMedium(o, "export ");
   std::stringstream escaped;
-  String::printEscaped(escaped, curr->name.str);
+  String::printEscaped(escaped, curr->name.view());
   printText(o, escaped.str(), false) << " (";
   switch (curr->kind) {
     case ExternalKind::Function:
@@ -3255,8 +3285,8 @@ void PrintSExpression::visitExport(Export* curr) {
 void PrintSExpression::emitImportHeader(Importable* curr) {
   printMedium(o, "import ");
   std::stringstream escapedModule, escapedBase;
-  String::printEscaped(escapedModule, curr->module.str);
-  String::printEscaped(escapedBase, curr->base.str);
+  String::printEscaped(escapedModule, curr->module.view());
+  String::printEscaped(escapedBase, curr->base.view());
   printText(o, escapedModule.str(), false) << ' ';
   printText(o, escapedBase.str(), false) << ' ';
 }
@@ -3314,7 +3344,7 @@ void PrintSExpression::visitFunction(Function* curr) {
 void PrintSExpression::visitImportedFunction(Function* curr) {
   doIndent(o, indent);
   currFunction = curr;
-  lastPrintedLocation = std::nullopt;
+  lastPrintedLocation.clear();
   o << '(';
   emitImportHeader(curr);
   printCodeAnnotations(curr->funcAnnotations);
@@ -3326,15 +3356,22 @@ void PrintSExpression::visitImportedFunction(Function* curr) {
 void PrintSExpression::visitDefinedFunction(Function* curr) {
   doIndent(o, indent);
   currFunction = curr;
-  lastPrintedLocation = std::nullopt;
+  lastPrintedLocation.clear();
   lastPrintIndent = 0;
-  if (currFunction->prologLocation) {
-    printDebugLocation(*currFunction->prologLocation);
+  if (!currFunction->prologLocation.empty()) {
+    printDebugLocation(currFunction->prologLocation);
   }
   printCodeAnnotations(curr->funcAnnotations);
   handleSignature(curr, true);
   incIndent();
+  StackIR* stackIR = nullptr;
+  if (moduleStackIR) {
+    stackIR = moduleStackIR->getStackIROrNull(curr);
+  }
   for (size_t i = curr->getVarIndexBase(); i < curr->getNumLocals(); i++) {
+    if (stackIR && !moduleStackIR->isLocalUsed(curr, i)) {
+      continue;
+    }
     doIndent(o, indent);
     o << '(';
     printMinor(o, "local ");
@@ -3343,10 +3380,6 @@ void PrintSExpression::visitDefinedFunction(Function* curr) {
     o << maybeNewLine;
   }
   // Print the body.
-  StackIR* stackIR = nullptr;
-  if (moduleStackIR) {
-    stackIR = moduleStackIR->getStackIROrNull(curr);
-  }
   if (stackIR) {
     printStackIR(stackIR, *this);
   } else {
@@ -3364,14 +3397,14 @@ void PrintSExpression::visitDefinedFunction(Function* curr) {
     }
     assert(controlFlowDepth == 0);
   }
-  if (currFunction->epilogLocation) {
+  if (!currFunction->epilogLocation.empty()) {
     // Print last debug location: mix of decIndent and printDebugLocation
     // logic.
     doIndent(o, indent);
     if (!minify) {
       indent--;
     }
-    printDebugLocation(*currFunction->epilogLocation);
+    printDebugLocation(currFunction->epilogLocation);
     o << ')';
   } else {
     decIndent();
@@ -3479,7 +3512,7 @@ void PrintSExpression::visitElementSegment(ElementSegment* curr) {
   printMedium(o, "elem ");
   curr->name.print(o);
 
-  if (curr->table.is()) {
+  if (curr->isActive()) {
     if (usesExpressions || currModule->tables.size() > 1) {
       // tableuse
       o << " (table ";
@@ -3559,7 +3592,7 @@ void PrintSExpression::visitMemory(Memory* curr) {
 }
 
 void PrintSExpression::visitDataSegment(DataSegment* curr) {
-  if (!curr->isPassive && !curr->offset) {
+  if (curr->isActive() && !curr->offset) {
     // This data segment must have been created from the datacount section but
     // not parsed yet. Skip it.
     return;
@@ -3569,7 +3602,7 @@ void PrintSExpression::visitDataSegment(DataSegment* curr) {
   printMajor(o, "data ");
   curr->name.print(o);
   o << ' ';
-  if (!curr->isPassive) {
+  if (curr->isActive()) {
     assert(!currModule || currModule->memories.size() > 0);
     if (!currModule || curr->memory != currModule->memories[0]->name) {
       o << "(memory ";
@@ -3832,20 +3865,15 @@ printStackInst(StackInst* inst, std::ostream& o, Function* func) {
   PrintSExpression printer(o);
   switch (inst->op) {
     case StackInst::Basic:
-    case StackInst::BlockBegin:
-    case StackInst::IfBegin:
-    case StackInst::LoopBegin:
-    case StackInst::TryBegin: {
-      PrintExpressionContents(printer).visit(inst->origin);
+    case StackInst::ControlFlowBegin: {
+      PrintExpressionContents(printer).visit(inst);
       break;
     }
-    case StackInst::BlockEnd:
-    case StackInst::IfEnd:
-    case StackInst::LoopEnd:
-    case StackInst::TryEnd: {
+    case StackInst::ControlFlowEnd: {
       printMedium(o, "end");
       o << " ;; type: ";
-      printer.printType(inst->type);
+      auto type = inst->origin->type;
+      printer.printType(type == Type::unreachable ? Type::none : type);
       break;
     }
     case StackInst::IfElse: {
@@ -3888,36 +3916,30 @@ static std::ostream& printStackIR(StackIR* ir, PrintSExpression& printer) {
     }
     switch (inst->op) {
       case StackInst::Basic: {
-        doIndent();
         // Pop is a pseudo instruction and should not be printed in the stack IR
         // format to make it valid wat form.
         if (inst->origin->is<Pop>()) {
-          break;
+          continue;
         }
 
+        doIndent();
         PrintExpressionContents(printer).visit(inst->origin);
         break;
       }
-      case StackInst::TryBegin:
-        catchIndexStack.push_back(0);
-        [[fallthrough]];
-      case StackInst::BlockBegin:
-      case StackInst::IfBegin:
-      case StackInst::LoopBegin:
-      case StackInst::TryTableBegin: {
+      case StackInst::ControlFlowBegin: {
+        if (inst->origin->is<Try>()) {
+          catchIndexStack.push_back(0);
+        }
         controlFlowDepth++;
         doIndent();
-        PrintExpressionContents(printer).visit(inst->origin);
+        PrintExpressionContents(printer).visit(inst);
         indent++;
         break;
       }
-      case StackInst::TryEnd:
-        catchIndexStack.pop_back();
-        [[fallthrough]];
-      case StackInst::BlockEnd:
-      case StackInst::IfEnd:
-      case StackInst::LoopEnd:
-      case StackInst::TryTableEnd: {
+      case StackInst::ControlFlowEnd: {
+        if (inst->origin->is<Try>()) {
+          catchIndexStack.pop_back();
+        }
         controlFlowDepth--;
         indent--;
         doIndent();
@@ -3958,6 +3980,7 @@ static std::ostream& printStackIR(StackIR* ir, PrintSExpression& printer) {
         } else {
           curr->delegateTarget.print(o);
         }
+        catchIndexStack.pop_back();
         break;
       }
       default:
@@ -4009,6 +4032,10 @@ std::ostream& operator<<(std::ostream& o, wasm::ModuleExpression pair) {
 }
 
 std::ostream& operator<<(std::ostream& o, wasm::ShallowExpression expression) {
+  if (Properties::hasUnwritableTypeImmediate(expression.expr)) {
+    o << "(; unreachable " << getExpressionName(expression.expr) << " ;)";
+    return o;
+  }
   wasm::PrintSExpression printer(o);
   printer.setModule(expression.module);
   wasm::PrintExpressionContents(printer).visit(expression.expr);
@@ -4044,6 +4071,9 @@ std::ostream& operator<<(std::ostream& os, wasm::MemoryOrder mo) {
   switch (mo) {
     case wasm::MemoryOrder::Unordered:
       os << "Unordered";
+      break;
+    case wasm::MemoryOrder::Relaxed:
+      os << "Relaxed";
       break;
     case wasm::MemoryOrder::SeqCst:
       os << "SeqCst";

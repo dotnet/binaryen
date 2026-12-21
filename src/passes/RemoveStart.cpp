@@ -1,5 +1,5 @@
 /*
- * Copyright 2025 WebAssembly Community Group participants
+ * Copyright 2026 WebAssembly Community Group participants
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -14,40 +14,19 @@
  * limitations under the License.
  */
 
-#include "tools/fuzzing.h"
+//
+// Removes the start function.
+//
+
+#include "pass.h"
 #include "wasm.h"
 
 namespace wasm {
 
-void FuzzParams::setDefaults() {
-  MAX_PARAMS = 10;
+struct RemoveStart : public Pass {
+  void run(Module* module) override { module->start = Name(); }
+};
 
-  MAX_VARS = 20;
-
-  MAX_GLOBALS = 30;
-
-  MAX_TUPLE_SIZE = 6;
-
-  MAX_STRUCT_SIZE = 6;
-
-  MAX_ARRAY_SIZE = 100;
-
-  MIN_HEAPTYPES = 4;
-  MAX_HEAPTYPES = 20;
-
-  TRIES = 10;
-
-  NESTING_LIMIT = 11;
-
-  BLOCK_FACTOR = 5;
-
-  USABLE_MEMORY = 16;
-
-  HANG_LIMIT = 100;
-
-  MAX_NEW_GC_TYPES = 25;
-
-  MAX_TRY_CATCHES = 4;
-}
+Pass* createRemoveStartPass() { return new RemoveStart(); }
 
 } // namespace wasm
