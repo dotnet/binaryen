@@ -86,14 +86,10 @@ extends:
               displayName: 'Clean up working directory'
 
             - bash: |
-                ./build.sh --ci --restore --build --pack $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) $(ClangTargetArg) $(ClangBinDirArg)
+                ./build.sh --ci --restore --build --pack --publish $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) $(ClangTargetArg) $(ClangBinDirArg) /p:AssetManifestOS=$(assetManifestOS) /p:PlatformName=$(assetManifestPlatform)
               displayName: 'Build and package'
               env:
                 ROOTFS_DIR: $(rootfs)
-
-            - bash:
-                ./eng/common/build.sh --ci --restore --publish --configuration $(_BuildConfig) $(_InternalBuildArgs) /p:AssetManifestOS=$(assetManifestOS) /p:PlatformName=$(assetManifestPlatform) --projects $(Build.SourcesDirectory)/binaryen.proj
-              displayName: Publish packages
 
           ############ LINUX ARM64 BUILD ############
           - job: Build_Linux_arm64
@@ -119,14 +115,10 @@ extends:
               displayName: 'Clean up working directory'
 
             - bash: |
-                ./build.sh --ci --restore --build --pack $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) $(ClangTargetArg) $(ClangBinDirArg)
+                ./build.sh --ci --restore --build --pack --publish $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) $(ClangTargetArg) $(ClangBinDirArg) /p:AssetManifestOS=$(assetManifestOS) /p:PlatformName=$(assetManifestPlatform)
               displayName: 'Build and package'
               env:
                 ROOTFS_DIR: $(rootfs)
-
-            - bash:
-                ./eng/common/build.sh --ci --restore --publish --configuration $(_BuildConfig) $(_InternalBuildArgs) /p:AssetManifestOS=$(assetManifestOS) /p:PlatformName=$(assetManifestPlatform) --projects $(Build.SourcesDirectory)/binaryen.proj
-              displayName: Publish packages
 
           ############ LINUX MUSL X64 BUILD ############
           - job: Build_Linux_musl_x64
@@ -152,14 +144,10 @@ extends:
               displayName: 'Clean up working directory'
 
             - bash: |
-                ./build.sh --ci --restore --build --pack $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) /p:OutputRid=linux-musl-$(assetManifestPlatform) $(ClangTargetArg) $(ClangBinDirArg)
+                ./build.sh --ci --restore --build --pack --publish $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) /p:OutputRid=linux-musl-$(assetManifestPlatform) $(ClangTargetArg) $(ClangBinDirArg) /p:AssetManifestOS=$(assetManifestOS) /p:PlatformName=$(assetManifestPlatform)
               displayName: 'Build and package'
               env:
                 ROOTFS_DIR: $(rootfs)
-
-            - bash:
-                ./eng/common/build.sh --ci --restore --publish --configuration $(_BuildConfig) $(_InternalBuildArgs) /p:AssetManifestOS=$(assetManifestOS) /p:PlatformName=$(assetManifestPlatform) --projects $(Build.SourcesDirectory)/binaryen.proj
-              displayName: Publish packages
 
           ############ LINUX MUSL ARM64 BUILD ############
           - job: Build_Linux_musl_arm64
@@ -185,14 +173,10 @@ extends:
               displayName: 'Clean up working directory'
 
             - bash: |
-                ./build.sh --ci --restore --build --pack $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) /p:OutputRid=linux-musl-$(assetManifestPlatform) $(ClangTargetArg) $(ClangBinDirArg)
+                ./build.sh --ci --restore --build --pack --publish $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) /p:OutputRid=linux-musl-$(assetManifestPlatform) $(ClangTargetArg) $(ClangBinDirArg) /p:AssetManifestOS=$(assetManifestOS) /p:PlatformName=$(assetManifestPlatform)
               displayName: 'Build and package'
               env:
                 ROOTFS_DIR: $(rootfs)
-
-            - bash:
-                ./eng/common/build.sh --ci --restore --publish --configuration $(_BuildConfig) $(_InternalBuildArgs) /p:AssetManifestOS=$(assetManifestOS) /p:PlatformName=$(assetManifestPlatform) --projects $(Build.SourcesDirectory)/binaryen.proj
-              displayName: Publish packages
 
           ############ MACOS X64 BUILD ############
           - job: Build_macOS_x64
@@ -214,12 +198,8 @@ extends:
               displayName: 'Clean up working directory'
 
             - bash: |
-                ./build.sh --ci --restore --build --pack $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs)
+                ./build.sh --ci --restore --build --pack --publish $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) /p:AssetManifestOS=$(assetManifestOS) /p:PlatformName=$(assetManifestPlatform)
               displayName: 'Build and package'
-
-            - bash:
-                ./eng/common/build.sh --ci --restore --publish --configuration $(_BuildConfig) $(_InternalBuildArgs) /p:AssetManifestOS=$(assetManifestOS) /p:PlatformName=$(assetManifestPlatform) --projects $(Build.SourcesDirectory)/binaryen.proj
-              displayName: Publish packages
 
           ############ MACOS ARM64 BUILD ############
           - job: Build_macOS_ARM64
@@ -241,12 +221,8 @@ extends:
               displayName: 'Clean up working directory'
 
             - bash: |
-                ./build.sh --ci --restore --build --pack $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs)
+                ./build.sh --ci --restore --build --pack --publish $(archflag) --configuration $(_BuildConfig) $(_InternalBuildArgs) /p:AssetManifestOS=$(assetManifestOS) /p:PlatformName=$(assetManifestPlatform)
               displayName: 'Build and package'
-
-            - bash:
-                ./eng/common/build.sh --ci --restore --publish --configuration $(_BuildConfig) $(_InternalBuildArgs) /p:AssetManifestOS=$(assetManifestOS) /p:PlatformName=$(assetManifestPlatform) --projects $(Build.SourcesDirectory)/binaryen.proj
-              displayName: Publish packages
 
           ############ WINDOWS X64 BUILD ############
           - job: Build_Windows_x64
@@ -267,11 +243,8 @@ extends:
                 git reset --hard HEAD
               displayName: 'Clean up working directory'
 
-            - powershell: eng\build.ps1 -ci -restore -build -pack $(archflag) -configuration $(_BuildConfig) $(_InternalBuildArgs)
+            - powershell: eng\build.ps1 -ci -restore -build -pack -publish $(archflag) -configuration $(_BuildConfig) $(_InternalBuildArgs) /p:AssetManifestOS=$(_BuildConfig)-$(assetManifestOS) /p:PlatformName=$(assetManifestPlatform)
               displayName: 'Build and package'
-
-            - powershell: eng\common\build.ps1 -ci -restore -publish -configuration $(_BuildConfig) $(_InternalBuildArgs) /p:AssetManifestOS=$(_BuildConfig)-$(assetManifestOS) /p:PlatformName=$(assetManifestPlatform) -projects $(Build.SourcesDirectory)\binaryen.proj
-              displayName: Publish packages
 
           ############ WINDOWS ARM64 BUILD ############
           - job: Build_Windows_arm64
@@ -292,11 +265,8 @@ extends:
                 git reset --hard HEAD
               displayName: 'Clean up working directory'
 
-            - powershell: eng\build.ps1 -ci -restore -build -pack $(archflag) -configuration $(_BuildConfig) $(_InternalBuildArgs)
+            - powershell: eng\build.ps1 -ci -restore -build -pack -publish $(archflag) -configuration $(_BuildConfig) $(_InternalBuildArgs) /p:AssetManifestOS=$(_BuildConfig)-$(assetManifestOS) /p:PlatformName=$(assetManifestPlatform)
               displayName: 'Build and package'
-
-            - powershell: eng\common\build.ps1 -ci -restore -publish -configuration $(_BuildConfig) $(_InternalBuildArgs) /p:AssetManifestOS=$(_BuildConfig)-$(assetManifestOS) /p:PlatformName=$(assetManifestPlatform) -projects $(Build.SourcesDirectory)\binaryen.proj
-              displayName: Publish packages
 
     ############ POST BUILD ARCADE LOGIC ############
     - template: /eng/common/templates-official/post-build/post-build.yml@self
